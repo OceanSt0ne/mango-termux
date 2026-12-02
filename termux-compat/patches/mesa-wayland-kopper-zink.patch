@@ -1,0 +1,22 @@
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3294,7 +3294,18 @@
+                           dri2_dpy->formats.num_formats))
+       goto cleanup;
+ 
+-   dri2_dpy->driver_name = strdup("swrast");
++   /* If the loader is forced to Zink, keep the kopper presentation path even
++    * when we ended up here via the software-surface fallback.  This lets
++    * Wayland present through Vulkan WSI/dmabuf on systems without an
++    * accessible DRM render node instead of silently falling back to wl_shm. */
++   const char *loader_override = os_get_option("MESA_LOADER_DRIVER_OVERRIDE");
++   const char *gallium_driver = os_get_option("GALLIUM_DRIVER");
++   bool use_zink = disp->Options.Zink ||
++      (loader_override && !strcmp(loader_override, "zink")) ||
++      (gallium_driver && !strcmp(gallium_driver, "zink"));
++   dri2_dpy->driver_name = strdup(use_zink ? "zink" : "swrast");
++   if (use_zink)
++      _eglLog(_EGL_DEBUG, "mango-egl-kopper: using zink kopper presentation");
+    dri2_detect_swrast_kopper(disp);
+ 
+    dri2_dpy->loader_funcs = dri2_dpy->kopper ? &kopper_loader_funcs
