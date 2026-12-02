@@ -317,6 +317,24 @@ mango-termux --restart -s foot
 
 `config.conf` и `config.toml` — альтернативные форматы; на Termux по умолчанию установлен `config.conf`. Модульные конфигурации подключаются через `source=./file.conf`; типичные файлы: `binds.conf`, `env.conf`, `input.conf`, `mics.conf`, `monitors.conf`, `windows.conf`, `animations.conf`, `layouts.conf`, `tags.conf`.
 
+Чтобы изменить разрешение вывода Termux:X11, добавьте строку `monitor_rule` в
+`$HOME/.config/mango/monitors.conf` (или `config.conf`). Вложенный X11-вывод обычно называется
+`X11-<номер>`, поэтому используйте регулярное выражение:
+
+```ini
+monitor_rule=name:X11-.*,width:<value>,height:<value>,refresh:<value>,x:<value>,y:<value>,scale:<value>,custom:<value>
+```
+
+Например, для вывода 2712x1220 при 60 Гц, масштабе 1 и обычном (не custom) режиме:
+
+```ini
+monitor_rule=name:X11-.*,width:2712,height:1220,refresh:60,x:0,y:0,scale:1,custom:0
+```
+
+Затем перечитайте конфигурацию по `Super+R` или перезапустите сессию через
+`mango-termux --restart`. `custom:1` запрашивает нестандартный режим, который поддерживается не
+всеми выводами; если экран становится чёрным, установите `custom:0`.
+
 Стандартная конфигурация перечитывается по `Super+R`; пользовательские конфигурации могут переназначить эту комбинацию. Мобильный профиль для 2K включает размытие окон и тени плавающих окон, но оставляет отключёнными полноэкранное размытие слоёв и тени слоёв:
 
 ```ini
