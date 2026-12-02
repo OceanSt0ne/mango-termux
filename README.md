@@ -294,6 +294,12 @@ children, not the compositor.
 
 `mango-noctalia` exports `MESA_SHADER_CACHE_DIR` and `MESA_SHADER_CACHE_MAX_SIZE` for Noctalia children and unsets `MESA_SHADER_CACHE_DISABLE`, `MESA_GLSL_CACHE_DISABLE`, and `MESA_GLSL_VERSION_OVERRIDE` so the Mesa shader cache stays enabled in the Noctalia rootfs.
 
+`noctalia` validates `WAYLAND_DISPLAY` and the Wayland socket before starting. It auto-detects a
+single `wayland-*` socket when the variable is unset or stale, refuses a second GUI instance, and on
+a non-zero exit prints the status plus the last lines of `$HOME/.cache/noctalia/noctalia.log`.
+`noctalia --diagnose` prints the resolved socket, renderer, loader, rootfs, and native binary;
+`NOCTALIA_VERBOSE=1` prints the same block before a normal launch.
+
 ```bash
 MANGO_X11_DISPLAY=:1 mango-termux
 MANGO_TERMUX_RENDERER=ahb mango-termux
@@ -491,7 +497,9 @@ The installer requires `glibc-runner` and exits with a `glibc-repo`/`glibc-runne
 - installs the patched rootfs `libEGL` via `termux-compat/install-egl-kopper.sh` and writes
   `MESA_VK_WSI_DEBUG=sw` into `runtime.env`;
 - links `$ROOTFS/usr/share/noctalia/assets` to `$PREFIX/glibc/lib/assets`, `$PREFIX/glibc/share/noctalia/assets`, and the private runtime equivalents; Noctalia 5.6 resolves its bundle relative to the loader, so these links are required;
-- creates `mics.conf` with `exec=noctalia` and ensures `config.conf` contains `source=./mics.conf`;
+- creates `mics.conf` with `exec=sh -c 'sleep 0.2 && exec noctalia'`, ensures `config.conf` contains
+  `source=./mics.conf`, and sets `env=TERMINAL,noctalia-terminal` in `env.conf`; this is idempotent
+  and also repairs pre-existing configs;
 - installs the `noctalia` and `mango-noctalia` launchers;
 - installs `noctalia-exec` and `noctalia-terminal`;
 - clears foreign IM/XKB variables and restores native XKB paths for children.
@@ -612,7 +620,15 @@ Common issues:
   `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno`, and
   Mesa in the rootfs with `proot-distro login archlinuxarm -- pacman -S mesa`.
 - `fatal: could not locate library assets`: rerun `./install-noctalia-termux.sh`; verify that `$PREFIX/glibc/lib/assets` and `$PREFIX/glibc/share/noctalia/assets` point to `$ROOTFS/usr/share/noctalia/assets`. Noctalia 5.6 ignores `NOCTALIA_ASSETS_DIR` for this lookup.
-- Noctalia does not autostart: the installer or `mango-integrate` must leave `exec=noctalia` in `mics.conf` and `source=./mics.conf` in `config.conf`; `--check` reports a missing source.
+- `noctalia` prints nothing and exits or hangs: Noctalia logs to `$HOME/.cache/noctalia/noctalia.log`.
+  Run `noctalia --diagnose` and check the log. The wrapper prints an error plus the log tail on a
+  non-zero exit; "another instance is already running" means use `noctalia msg ...` or restart the
+  session.
+- `error: Wayland socket not found`: start `mango-termux`, or use a socket from
+  `ls "$PREFIX/tmp"/wayland-*` via `WAYLAND_DISPLAY=... noctalia`.
+- Noctalia does not autostart: the installer or `mango-integrate` must leave one `exec=... noctalia`
+  line in `mics.conf`, `source=./mics.conf` in `config.conf`, and `env=TERMINAL,noctalia-terminal` in
+  `env.conf`; `--check` reports a missing source. Rerun either tool; both repair existing configs.
 - No `noctalia msg` keybindings work: they are not installed by default. Add optional bindings manually if wanted.
 - `--check` warnings for `libdisplay-info.so.2` or `libvulkan_freedreno.so` are non-fatal: Noctalia uses EGL, and `noctalia-exec` supplies native Vulkan to children.
 - Desktop application shortcuts or IME are broken: launch through `noctalia-exec`, keep the native `XKB_CONFIG_ROOT`, and do not inherit rootfs IM variables.
