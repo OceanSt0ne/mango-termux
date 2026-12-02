@@ -471,7 +471,7 @@ Rootfs discovery order:
 3. `$PREFIX/var/lib/proot-distro/installed-rootfs/*`
 4. `$PREFIX/var/lib/proot-distro/containers/*/rootfs`
 
-The installer requires `glibc-runner` and exits with an `apt install glibc-runner` hint when the loader is missing. It bootstraps `archlinuxarm` and Noctalia when no usable rootfs exists (network required); `--no-bootstrap` makes that an error. It:
+The installer requires `glibc-runner` and exits with an `apt install glibc-runner` hint when the loader is missing. It bootstraps the `menci/archlinuxarm` image and Noctalia when no usable rootfs exists (network required); `--no-bootstrap` makes that an error. It:
 
 - builds a private runtime under `$PREFIX/libexec/mango-termux`;
 - copies required rootfs libraries into `rootfs-libs`;

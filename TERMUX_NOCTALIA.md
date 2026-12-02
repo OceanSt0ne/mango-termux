@@ -99,8 +99,9 @@ stock Termux `wlroots` package files; `apt install --reinstall wlroots` restores
 Discovery happens once, at install time: `--rootfs PATH`, `NOCTALIA_ROOTFS`,
 `$PREFIX/var/lib/proot-distro/installed-rootfs/*`, then `$PREFIX/var/lib/proot-distro/containers/*/rootfs`.
 
-- With no usable rootfs and no explicit override, the installer bootstraps `archlinuxarm` with
-  `proot-distro`, then runs `pacman -Syu --noconfirm` and `pacman -S --needed --noconfirm noctalia`.
+- With no usable rootfs and no explicit override, the installer bootstraps the `menci/archlinuxarm`
+  image with `proot-distro`, then runs `pacman -Syu --noconfirm` and
+  `pacman -S --needed --noconfirm noctalia`.
 - An explicit `--rootfs` or `NOCTALIA_ROOTFS` is fail-fast and never bootstraps; `--no-bootstrap` turns a
   missing rootfs into an error and `--bootstrap-rootfs` requests the bootstrap path. `--check` is
   read-only and also verifies the asset links and the `mics.conf` autostart source; `--force` rebuilds

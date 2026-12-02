@@ -478,7 +478,7 @@ Noctalia 5.6.x работает в Termux нативно через glibc-заг
 3. `$PREFIX/var/lib/proot-distro/installed-rootfs/*`
 4. `$PREFIX/var/lib/proot-distro/containers/*/rootfs`
 
-Установщику нужен `glibc-runner`; при отсутствии загрузчика он завершается с подсказкой `apt install glibc-runner`. Если подходящего rootfs нет, установщик разворачивает `archlinuxarm` и Noctalia (нужна сеть); с `--no-bootstrap` это становится ошибкой.
+Установщику нужен `glibc-runner`; при отсутствии загрузчика он завершается с подсказкой `apt install glibc-runner`. Если подходящего rootfs нет, установщик разворачивает образ `menci/archlinuxarm` и Noctalia (нужна сеть); с `--no-bootstrap` это становится ошибкой.
 
 Установщик:
 
