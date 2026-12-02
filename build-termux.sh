@@ -58,6 +58,8 @@ if [[ "${MANGO_SKIP_KGSL:-0}" != "1" && -e /dev/kgsl-3d0 ]]; then
 fi
 if [[ -n "$missing" ]]; then
   echo "Missing build dependencies:$missing"
+  echo "If a package is not found, install the repos first:"
+  echo "  apt install x11-repo tur-repo && apt update"
   echo "Install e.g.: apt install clang pkg-config ninja patchelf git python-pip \\"
   echo "  wlroots libwayland libwayland-protocols libxkbcommon libpixman \\"
   echo "  libdrm libxcb xcb-util-wm xcb-util-renderutil xwayland \\"
