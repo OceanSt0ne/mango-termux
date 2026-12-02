@@ -121,39 +121,133 @@ Verify the installation:
 
 ## 4. Quick Start
 
-Open the Termux:X11 app before starting Mango. Start the launcher from Termux with `mango-termux`.
+This is the complete path from a fresh Termux installation to a running MangoWM session. Run the
+commands in Termux one block at a time; do not type the comments.
 
-The first run creates configs and may install the KGSL stack and integrations. Existing config files are never overwritten by the build; visible effects are enabled only in newly created configs.
+### 4.1 Prepare Termux
+
+1. Install the Termux app and the Termux:X11 app. Use the F-Droid builds (the Play Store versions are
+   outdated). Open Termux:X11 at least once.
+2. Open Termux and install Git, which is needed to clone the repository:
+
+   ```bash
+   pkg update -y
+   pkg install -y git
+   ```
+
+3. Install the build dependencies and the X11 packages (the full explanation is in section 2):
+
+   ```bash
+   apt install -y x11-repo
+   apt update
+   apt install -y termux-x11-nightly clang pkg-config ninja patchelf python-pip \
+     wlroots libwayland libwayland-protocols libxkbcommon libpixman \
+     libdrm libxcb xcb-util-wm xcb-util-renderutil xwayland \
+     libglvnd-dev mesa mesa-dev mesa-vulkan-icd-freedreno \
+     littlecms vulkan-loader pcre2 pango cjson libandroid-wordexp dpkg curl
+   python -m pip install meson
+   ```
+
+### 4.2 Clone and build MangoWM
+
+```bash
+git clone https://github.com/OceanSt0ne/mango-termux.git ~/mango-termux
+cd ~/mango-termux
+bash ./build-termux.sh
+```
+
+If the repository already exists, skip `git clone` and start with `cd ~/mango-termux`.
+
+`build-termux.sh` installs MangoWM into `$PREFIX`, builds scenefx and Mango, installs the private
+KGSL stack when `/dev/kgsl-3d0` exists, and runs the integrations. It never overwrites existing
+configs; visible effects are enabled only in newly created ones.
+
+### 4.3 Start MangoWM
+
+Open the Termux:X11 app first, then run:
 
 ```bash
 mango-termux
+```
+
+The first run creates the configs and may install the KGSL stack and integrations. The launcher
+prints `Waiting for Termux:X11 to resize to full screen ...` while it waits for the Android app to
+resize the X11 output; a few seconds is normal. If it does not finish, bring Termux:X11 to full
+screen and run:
+
+```bash
 mango-termux --restart
+```
+
+To restart a running session at any time:
+
+```bash
+mango-termux --restart
+```
+
+Other renderers, only if needed:
+
+```bash
 MANGO_TERMUX_RENDERER=ahb mango-termux
 MANGO_TERMUX_RENDERER=pixman mango-termux
 ```
 
-MangoWM alone is ready after the first command. Noctalia is a separate optional step:
-
-```bash
-./install-noctalia-termux.sh
-mango-termux --restart
-```
-
-Before installing Noctalia, also install the custom wlroots-termux and confirm that the patched
-`libEGL` was installed (the installer runs `termux-compat/install-egl-kopper.sh`). See section 8.
-
-The launcher prints `Waiting for Termux:X11 to resize to full screen ...` while it waits for the
-Android app to resize the X11 output; a few seconds is normal. If it does not finish, bring the
-Termux:X11 app to full screen and use `mango-termux --restart`. Verify the renderer with:
+Verify that the compositor uses hardware rendering:
 
 ```bash
 grep -a 'zink Vulkan' "$PREFIX/tmp/mango-session.log" | tail -1
 grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
 ```
 
-On 2K displays, enable window blur only with the optimized path and no more than two passes. The mobile 2K defaults from `assets/config.conf` are `blur=1`, `blur_optimized=1`, `blur_params_num_passes = 2`, `blur_params_radius = 4`; more passes or layer blur cause FPS drops on Adreno 735 (see section 10).
+A line with `zink Vulkan ... Turnip` is expected; `llvmpipe` must not appear.
 
-If the session does not appear, check the Termux:X11 app and the launcher log at `$PREFIX/tmp/termux-x11.log`.
+### 4.4 Optional: install Noctalia
+
+Skip this step if you only need MangoWM. MangoWM works on the stock Termux `wlroots`; Noctalia
+additionally needs the custom wlroots-termux and the patched `libEGL`.
+
+1. Install the extra packages:
+
+   ```bash
+   apt install -y glibc-runner proot-distro foot
+   ```
+
+2. Clone and build the custom wlroots-termux:
+
+   ```bash
+   git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
+   cd ~/wlroots-termux
+   meson setup build --prefix="$PREFIX" \
+     -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
+     -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
+   ninja -C build
+   ninja -C build install
+   ```
+
+   If the repository already exists, skip `git clone` and start with `cd ~/wlroots-termux`.
+
+3. Return to the MangoWM repository and install Noctalia:
+
+   ```bash
+   cd ~/mango-termux
+   bash ./install-noctalia-termux.sh
+   mango-termux --restart
+   ```
+
+   The installer runs `termux-compat/install-egl-kopper.sh` automatically, installs the patched
+   `libEGL` into the Arch rootfs, and writes `MESA_VK_WSI_DEBUG=sw` into `runtime.env`.
+
+See section 8 and [TERMUX_NOCTALIA.md](TERMUX_NOCTALIA.md) for details, verification, and rollback.
+
+### 4.5 2K displays
+
+On 2K displays, enable window blur only with the optimized path and no more than two passes. The
+mobile 2K defaults from `assets/config.conf` are `blur=1`, `blur_optimized=1`,
+`blur_params_num_passes = 2`, `blur_params_radius = 4`; more passes or layer blur cause FPS drops on
+Adreno 735 (see section 10).
+
+If the session does not appear, check the Termux:X11 app and the launcher log at
+`$PREFIX/tmp/termux-x11.log`.
 
 ## 5. Launcher and Environment
 

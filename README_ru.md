@@ -121,37 +121,128 @@ MANGO_SKIP_FIREFOX_FIX=1 ./build-termux.sh
 
 ## 4. Быстрый старт
 
-Сначала откройте приложение Termux:X11, затем запустите launcher из Termux командой `mango-termux`.
+Это полная инструкция от чистого Termux до запущенной сессии MangoWM. Выполняйте команды в Termux
+блоками; комментарии вводить не нужно.
 
-Первый запуск создаёт конфигурации и при необходимости устанавливает KGSL и интеграции. Сборка никогда не перезаписывает существующие конфигурации: видимые эффекты включаются только в новых файлах.
+### 4.1 Подготовьте Termux
+
+1. Установите приложение Termux и приложение Termux:X11. Используйте сборки с F-Droid (версии из
+   Play Store устарели). Откройте Termux:X11 хотя бы один раз.
+2. Откройте Termux и установите Git, который нужен для клонирования репозитория:
+
+   ```bash
+   pkg update -y
+   pkg install -y git
+   ```
+
+3. Установите зависимости сборки и пакеты X11 (подробности — в разделе 2):
+
+   ```bash
+   apt install -y x11-repo
+   apt update
+   apt install -y termux-x11-nightly clang pkg-config ninja patchelf python-pip \
+     wlroots libwayland libwayland-protocols libxkbcommon libpixman \
+     libdrm libxcb xcb-util-wm xcb-util-renderutil xwayland \
+     libglvnd-dev mesa mesa-dev mesa-vulkan-icd-freedreno \
+     littlecms vulkan-loader pcre2 pango cjson libandroid-wordexp dpkg curl
+   python -m pip install meson
+   ```
+
+### 4.2 Склонируйте и соберите MangoWM
+
+```bash
+git clone https://github.com/OceanSt0ne/mango-termux.git ~/mango-termux
+cd ~/mango-termux
+bash ./build-termux.sh
+```
+
+Если репозиторий уже есть, пропустите `git clone` и начните с `cd ~/mango-termux`.
+
+`build-termux.sh` устанавливает MangoWM в `$PREFIX`, собирает scenefx и Mango, ставит приватный
+стек KGSL, если существует `/dev/kgsl-3d0`, и запускает интеграции. Существующие конфигурации он
+никогда не перезаписывает: видимые эффекты включаются только в новых файлах.
+
+### 4.3 Запустите MangoWM
+
+Сначала откройте приложение Termux:X11, затем выполните:
 
 ```bash
 mango-termux
+```
+
+Первый запуск создаёт конфигурации и при необходимости ставит KGSL и интеграции. Launcher печатает
+`Waiting for Termux:X11 to resize to full screen ...`, пока ждёт, когда приложение Android изменит
+размер X11-вывода; несколько секунд — норма. Если ожидание не заканчивается, откройте Termux:X11
+на весь экран и выполните:
+
+```bash
 mango-termux --restart
+```
+
+Перезапуск работающей сессии в любой момент:
+
+```bash
+mango-termux --restart
+```
+
+Другие рендереры, только при необходимости:
+
+```bash
 MANGO_TERMUX_RENDERER=ahb mango-termux
 MANGO_TERMUX_RENDERER=pixman mango-termux
 ```
 
-MangoWM готов после первой команды. Noctalia — отдельный необязательный шаг:
-
-```bash
-./install-noctalia-termux.sh
-mango-termux --restart
-```
-
-Перед установкой Noctalia также поставьте кастомный wlroots-termux и убедитесь, что установлен
-патченный `libEGL` (установщик запускает `termux-compat/install-egl-kopper.sh`). См. раздел 8.
-
-Launcher печатает `Waiting for Termux:X11 to resize to full screen ...`, пока ждёт, когда приложение
-Android изменит размер X11-вывода; несколько секунд — норма. Если ожидание не заканчивается,
-откройте Termux:X11 на весь экран и выполните `mango-termux --restart`. Проверка рендерера:
+Проверьте, что композитор использует аппаратный рендеринг:
 
 ```bash
 grep -a 'zink Vulkan' "$PREFIX/tmp/mango-session.log" | tail -1
 grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
 ```
 
-На экранах 2K размытие включайте только с оптимизированным проходом и не более двух проходов, иначе резко упадёт FPS:
+Ожидается строка `zink Vulkan ... Turnip`; `llvmpipe` быть не должно.
+
+### 4.4 Необязательно: установите Noctalia
+
+Пропустите этот шаг, если нужен только MangoWM. MangoWM работает на стоковом `wlroots` из Termux;
+Noctalia дополнительно требует кастомный wlroots-termux и патченный `libEGL`.
+
+1. Установите дополнительные пакеты:
+
+   ```bash
+   apt install -y glibc-runner proot-distro foot
+   ```
+
+2. Склонируйте и соберите кастомный wlroots-termux:
+
+   ```bash
+   git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
+   cd ~/wlroots-termux
+   meson setup build --prefix="$PREFIX" \
+     -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
+     -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
+   ninja -C build
+   ninja -C build install
+   ```
+
+   Если репозиторий уже есть, пропустите `git clone` и начните с `cd ~/wlroots-termux`.
+
+3. Вернитесь в репозиторий MangoWM и установите Noctalia:
+
+   ```bash
+   cd ~/mango-termux
+   bash ./install-noctalia-termux.sh
+   mango-termux --restart
+   ```
+
+   Установщик сам запускает `termux-compat/install-egl-kopper.sh`, ставит патченный `libEGL` в
+   rootfs Arch и записывает `MESA_VK_WSI_DEBUG=sw` в `runtime.env`.
+
+Подробности, проверка и откат — в разделе 8 и [TERMUX_NOCTALIA_ru.md](TERMUX_NOCTALIA_ru.md).
+
+### 4.5 Экраны 2K
+
+На экранах 2K размытие включайте только с оптимизированным проходом и не более двух проходов,
+иначе резко упадёт FPS. Мобильные значения по умолчанию из `assets/config.conf`:
 
 ```ini
 blur=1
@@ -160,8 +251,11 @@ blur_params_num_passes=2
 ```
 
 Затем перечитайте конфигурацию `Super+R` или перезапустите сессию `mango-termux --restart`.
+Дополнительные параметры: `blur_params_radius = 4`; больше проходов или размытие слоёв вызывают
+падение FPS на Adreno 735 (см. раздел 10).
 
-Если сессия не появилась, проверьте приложение Termux:X11 и журнал launcher `$PREFIX/tmp/termux-x11.log`.
+Если сессия не появилась, проверьте приложение Termux:X11 и журнал launcher
+`$PREFIX/tmp/termux-x11.log`.
 
 ## 5. Запуск и окружение
 
