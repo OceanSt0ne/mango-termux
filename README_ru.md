@@ -298,6 +298,8 @@ blur_params_num_passes=2
 
 Кэш шейдеров Mesa: лаунчер `mango-noctalia` экспортирует `MESA_SHADER_CACHE_DIR=$XDG_CACHE_HOME/mesa_shader_cache_noctalia` (по умолчанию `$HOME/.cache/mesa_shader_cache_noctalia`) с `MESA_SHADER_CACHE_MAX_SIZE=256M` и снимает унаследованные `MESA_SHADER_CACHE_DISABLE`, `MESA_GLSL_CACHE_DISABLE` и `MESA_GLSL_VERSION_OVERRIDE`, чтобы кэш шейдеров не инвалидировался между запусками Noctalia.
 
+`noctalia` перед запуском проверяет `WAYLAND_DISPLAY` и Wayland-сокет. Если переменная не задана или устарела, он автоматически выбирает единственный сокет `wayland-*`, отклоняет повторный GUI-запуск, а при ненулевом коде возврата печатает статус и последние строки `$HOME/.cache/noctalia/noctalia.log`. `noctalia --diagnose` печатает найденный сокет, рендерер, загрузчик, rootfs и нативный бинарник; `NOCTALIA_VERBOSE=1` печатает тот же блок перед обычным запуском.
+
 `TERMINAL` и переменные `XKB_*` задаются автоматически; переопределяйте их только при необходимости.
 
 ```bash
@@ -500,7 +502,7 @@ Noctalia 5.6.x работает в Termux нативно через glibc-заг
 - ставит патченный `libEGL` rootfs через `termux-compat/install-egl-kopper.sh` и записывает
   `MESA_VK_WSI_DEBUG=sw` в `runtime.env`;
 - связывает `$ROOTFS/usr/share/noctalia/assets` с `$PREFIX/glibc/lib/assets`, `$PREFIX/glibc/share/noctalia/assets` и аналогичными путями приватной среды; Noctalia 5.6 ищет ресурсы относительно загрузчика, поэтому эти ссылки обязательны;
-- создаёт `mics.conf` с `exec=noctalia` и добавляет `source=./mics.conf` в `config.conf`;
+- создаёт `mics.conf` с `exec=sh -c 'sleep 0.2 && exec noctalia'`, добавляет `source=./mics.conf` в `config.conf` и `env=TERMINAL,noctalia-terminal` в `env.conf`; изменения идемпотентны и исправляют уже существующие конфиги;
 - устанавливает launcher'ы `noctalia` и `mango-noctalia`;
 - устанавливает `noctalia-exec` и `noctalia-terminal`;
 - очищает чужие переменные IM/XKB и восстанавливает нативные пути XKB для дочерних процессов.
@@ -612,7 +614,9 @@ vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverName'
 - `rootfs Turnip has no KGSL support`: выполните `termux-compat/build-arch-turnip.sh` (сборка Turnip с поддержкой `/dev/kgsl-3d0`) или установите нативный glibc Turnip; иначе Noctalia может быть чёрной или использовать `llvmpipe`.
 - `rootfs Mesa EGL missing` или `graphics stack is incomplete`: установите Termux Mesa/Turnip командой `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno`, а Mesa в rootfs — командой `proot-distro login archlinuxarm -- pacman -S mesa`.
 - `fatal: could not locate library assets`: повторно запустите `./install-noctalia-termux.sh`; проверьте, что `$PREFIX/glibc/lib/assets` и `$PREFIX/glibc/share/noctalia/assets` указывают на `$ROOTFS/usr/share/noctalia/assets`. Для этого поиска Noctalia 5.6 игнорирует `NOCTALIA_ASSETS_DIR`.
-- Noctalia не запускается автоматически: установщик или `mango-integrate` должны оставить `exec=noctalia` в `mics.conf` и `source=./mics.conf` в `config.conf`; `--check` сообщает об отсутствующем подключении.
+- `noctalia` ничего не печатает и завершается или висит: лог Noctalia — `$HOME/.cache/noctalia/noctalia.log`. Запустите `noctalia --diagnose` и проверьте лог. При ненулевом коде возврата лаунчер печатает ошибку и хвост лога; «another instance is already running» означает, что нужно использовать `noctalia msg ...` или перезапустить сессию.
+- `error: Wayland socket not found`: запустите `mango-termux` или используйте сокет из `ls "$PREFIX/tmp"/wayland-*` через `WAYLAND_DISPLAY=... noctalia`.
+- Noctalia не запускается автоматически: установщик или `mango-integrate` должны оставить одну строку `exec=... noctalia` в `mics.conf`, `source=./mics.conf` в `config.conf` и `env=TERMINAL,noctalia-terminal` в `env.conf`; `--check` сообщает об отсутствующем подключении. Повторите любой из инструментов; они исправляют существующие конфиги.
 - Биндинги `noctalia msg` не работают: по умолчанию они не устанавливаются. Добавьте их вручную при необходимости.
 - Предупреждения `--check` о `libdisplay-info.so.2` или `libvulkan_freedreno.so` не фатальны: Noctalia использует EGL, а `noctalia-exec` передаёт дочерним процессам нативный Vulkan.
 - Ярлыки приложений или ввод в Noctalia не работают: запускайте через `noctalia-exec`, сохраняйте нативный `XKB_CONFIG_ROOT` и не наследуйте IM-переменные rootfs.

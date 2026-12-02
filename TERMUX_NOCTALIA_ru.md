@@ -83,7 +83,7 @@ ninja -C build && ninja -C build install
 - Если пригодного rootfs нет и явного переопределения нет, установщик разворачивает образ `menci/archlinuxarm` через `proot-distro`, затем выполняет `pacman -Syu --noconfirm` и `pacman -S --needed --noconfirm noctalia`.
 - Явный `--rootfs` или `NOCTALIA_ROOTFS` при непригодном дереве сразу завершается ошибкой и не запускает bootstrap; `--no-bootstrap` превращает отсутствие rootfs в ошибку, а `--bootstrap-rootfs` явно запрашивает bootstrap. `--check` только читает файлы и дополнительно проверяет ссылки на ресурсы и подключение автозапуска `mics.conf`; `--force` пересобирает приватное окружение без удаления rootfs, `--no-integrate` пропускает интеграцию, `--quiet` сокращает вывод.
 - Установщик создаёт `$PREFIX/libexec/mango-termux` с `rootfs-libs/`, `egl_vendor.d/50_mesa.json`, `vulkan/icd.d/freedreno_icd.aarch64.json`, `runtime.env` и необязательным патченным `noctalia-native`; он связывает `$ROOTFS/usr/share/noctalia/assets` с `$PREFIX/glibc/lib/assets`, `$PREFIX/glibc/share/noctalia/assets`, `$PREFIX/libexec/mango-termux/assets` и `$PREFIX/libexec/mango-termux/share/noctalia/assets`. Noctalia 5.6 ищет ресурсы относительно загрузчика, поэтому эти ссылки обязательны. Затем установщик ставит `noctalia` и побайтово идентичный `mango-noctalia`, а также `noctalia-exec` и `noctalia-terminal`.
-- Затем он запускает `mango-integrate`, переносит конфигурацию, состояние, данные и обои, переписывает пути `/root/`, обеспечивает `exec=noctalia` в `mics.conf` и `source=./mics.conf` в `config.conf`, задаёт `launch_apps_custom_command = "noctalia-exec $CMD"` и `reserve_space = true`, а также прогревает кэши.
+- Затем он устанавливает launcher'ы и запускает `mango-integrate`, переносит конфигурацию, состояние, данные и обои, переписывает пути `/root/`, задаёт `exec=sh -c 'sleep 0.2 && exec noctalia'` в `mics.conf`, `source=./mics.conf` в `config.conf` и `env=TERMINAL,noctalia-terminal` в `env.conf`, выставляет `launch_apps_custom_command = "noctalia-exec $CMD"` и `reserve_space = true`, а также прогревает кэши. Изменения идемпотентны и применяются даже к уже существующим `config.conf`, `mics.conf` и `env.conf` базовой установки MangoWM.
 
 ```bash
 ./install-noctalia-termux.sh
@@ -97,6 +97,11 @@ mango-termux --restart
 ## 4. Нативный лаунчер
 
 `$PREFIX/bin/noctalia` и `$PREFIX/bin/mango-noctalia` создаются установщиком и побайтово совпадают; старый лаунчер один раз сохраняется как `.proot-bak` или `.mango-bak`.
+
+- Перед запуском лаунчер проверяет `WAYLAND_DISPLAY` и Unix-сокет. Если переменная не задана или устарела, он автоматически выбирает единственный сокет `wayland-*`; если сокетов нет — завершается с понятной ошибкой, а не молча.
+- Повторный GUI-запуск отклоняется, если присутствует IPC-сокет Noctalia и запущен процесс Noctalia; сообщение подсказывает `noctalia msg` или перезапуск сессии.
+- Noctalia запускается как дочерний процесс под контролем лаунчера. При ненулевом коде возврата лаунчер печатает статус и последние 20 строк `$XDG_CACHE_HOME/noctalia/noctalia.log` (обычно `$HOME/.cache/noctalia/noctalia.log`).
+- `noctalia --diagnose` печатает найденный Wayland-сокет, рендерер, загрузчик, rootfs и нативный бинарник. `NOCTALIA_VERBOSE=1` печатает тот же блок перед обычным запуском.
 
 - Лаунчер задаёт нативные `PREFIX`, `HOME`, `SHELL` (fish, запасной bash), `TMPDIR`, `XDG_RUNTIME_DIR=$PREFIX/tmp` и `PATH=$PREFIX/bin:/system/bin:/system/xbin`.
 - При чтении `$PREFIX/tmp/mango-session.env` он сохраняет унаследованные `WAYLAND_DISPLAY` и `MANGO_INSTANCE_SIGNATURE`, а затем восстанавливает их.
@@ -175,7 +180,7 @@ cat "$PREFIX/libexec/mango-termux/runtime.env"
 MangoWM записывает `MANGO_INSTANCE_SIGNATURE` с путём к своему IPC-сокету `$XDG_RUNTIME_DIR/mango-<pid>.sock` в `src/ipc/ipc.c`.
 
 - Лаунчер сохраняет унаследованное значение, поэтому Noctalia определяет Mango и использует нативный workspace-бэкенд `mango-ipc` через `mmsg`. Если подпись отсутствует или непригодна, в лог пишется `Mango detected but MANGO_INSTANCE_SIGNATURE socket IPC is missing or unusable`, после чего используется `ext-workspace`.
-- В `mics.conf` есть одна строка автозапуска `exec=noctalia`; установщик и `mango-integrate` обеспечивают наличие `source=./mics.conf` в `config.conf`. Биндинги `noctalia msg` по умолчанию не устанавливаются; при необходимости добавьте их в `config.conf` или подключаемый `binds.conf`. `noctalia msg ...` и `mmsg` — нативные клиенты, которым не нужен D-Bus, а `mmsg get version` проверяет живость IPC.
+- В `mics.conf` есть одна строка автозапуска `exec=sh -c 'sleep 0.2 && exec noctalia'`; установщик и `mango-integrate` обеспечивают наличие `source=./mics.conf` в `config.conf` и `env=TERMINAL,noctalia-terminal` в `env.conf`. Изменения идемпотентны и применяются к уже существующим конфигам. Биндинги `noctalia msg` по умолчанию не устанавливаются; при необходимости добавьте их в `config.conf` или подключаемый `binds.conf`. `noctalia msg ...` и `mmsg` — нативные клиенты, которым не нужен D-Bus, а `mmsg get version` проверяет живость IPC.
 - `mango-integrate` принимает `--quiet`, `--check`, `--no-firefox`, `--no-terminals` и `-h`/`--help`; `--check` только читает файлы и завершается с ненулевым кодом при отсутствии обёрток или патченных элементов рабочего стола.
 - Панели используют layer-shell, а `reserve_space = true` не даёт заголовкам тайловых окон скрываться под ними; верхние и нижние панели не забирают фокус клавиатуры, а оверлейные лаунчеры могут. `run-mango.sh --restart` и `mango-termux --restart` обновляют интеграцию и завершают оставшуюся Noctalia; `MANGO_SKIP_INTEGRATIONS=1` пропускает обновление интеграции.
 
@@ -211,6 +216,8 @@ command -v foot kitty ghostty firefox fish
 - Отсутствие `libdisplay-info.so.2` или `libvulkan_freedreno.so` в rootfs выводится как необязательное предупреждение, а не ошибка: Noctalia использует EGL, а `noctalia-exec` передаёт дочерним процессам нативный Vulkan.
 - `mango-integrate --check` только читает файлы и завершается с ненулевым кодом при отсутствии обёрток или патченных записей. Отдельная проверка `./install-noctalia-termux.sh --check` сообщает об отсутствии `patchelf` как `FAIL: patchelf not found (patched fallback unavailable)`; прямой режим работает и без него.
 - `"$PREFIX/bin/noctalia" --version` печатает установленную версию без запущенной сессии, а `pgrep -af` должен показывать один нативный процесс `noctalia` или `noctalia-native` и не показывать `proot`.
+- `noctalia --diagnose` печатает найденный Wayland-сокет, рендерер, загрузчик, rootfs и нативный бинарник. Подробный лог Noctalia — `$HOME/.cache/noctalia/noctalia.log`; при ненулевом коде возврата лаунчер печатает его последние строки.
+- Автозапуск настроен, если в `mics.conf` есть одна строка `exec=... noctalia`, в `config.conf` — `source=./mics.conf`, а в `env.conf` — `env=TERMINAL,noctalia-terminal`.
 - В Termux:X11 появляется панель Noctalia, а `noctalia msg panel-toggle launcher` переключает лаунчер. Если этого не происходит, проверьте, что процесс унаследовал `MANGO_INSTANCE_SIGNATURE`.
 - В логе композитора виден аппаратный рендерер, например `renderer="zink Vulkan 1.4(Turnip Adreno (TM) 735 (MESA_TURNIP))"`. `llvmpipe` быть не должно. Лог — `$PREFIX/tmp/mango-session.log`; каталог `$PREFIX/tmp` энергозависим и может очищаться при уходе Android в сон.
 - `Waiting for Termux:X11 to resize to full screen ...` печатает `run-mango.sh`, пока ждёт, когда приложение Android закончит менять размер X11-вывода. Это нормально в течение нескольких секунд. Если ожидание не заканчивается, откройте Termux:X11, включите полноэкранный режим и выполните `mango-termux --restart`.
@@ -223,6 +230,10 @@ pgrep -af '/usr/bin/noctalia|libexec/mango-termux/noctalia-native'
 ls -l "$PREFIX/glibc/lib/assets" "$PREFIX/glibc/share/noctalia/assets"
 grep -a 'zink Vulkan' "$PREFIX/tmp/mango-session.log" | tail -1
 grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
+noctalia --diagnose
+grep -nE 'exec=.*noctalia' "$HOME/.config/mango/mics.conf"
+grep -n 'source=.*mics.conf' "$HOME/.config/mango/config.conf"
+grep -n '^env=TERMINAL,noctalia-terminal$' "$HOME/.config/mango/env.conf"
 ```
 
 ## 9. Устранение неполадок
@@ -234,7 +245,9 @@ grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
 - `rootfs Mesa EGL missing` или `graphics stack is incomplete` означают, что не хватает Termux Mesa/Turnip или Mesa в rootfs; установите пакеты Termux командой `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno`, а Mesa в rootfs — командой `proot-distro login archlinuxarm -- pacman -S mesa`.
 - `FAIL: private link missing`, `FAIL: runtime env missing or stale`, отсутствующий лаунчер, неполное приватное окружение и ошибки EGL/GBM требуют повторного запуска установщика, при необходимости с `--force`; глобальную ссылку `libxml2.so.2` создавать нельзя. Ошибки лаунчера `missing runtime env`, `installed rootfs is not usable`, `Termux glibc loader not found` и `NOCTALIA_ROOTFS=... does not match installed rootfs` означают то же самое.
 - `fatal: could not locate library assets: fonts/noctalia-tabler.ttf and fonts/tabler.json are required` означает отсутствующие или устаревшие ссылки на ресурсы. Повторно запустите `./install-noctalia-termux.sh`; проверьте, что `$PREFIX/glibc/lib/assets` и `$PREFIX/glibc/share/noctalia/assets` указывают на `$ROOTFS/usr/share/noctalia/assets`. Для этого поиска Noctalia 5.6 игнорирует `NOCTALIA_ASSETS_DIR`.
-- Noctalia не запускается автоматически: установщик или `mango-integrate` должны оставить `exec=noctalia` в `mics.conf` и `source=./mics.conf` в `config.conf`; `--check` сообщает об отсутствующем подключении. После редактирования любого из файлов повторите установщик или `mango-integrate`.
+- `noctalia` ничего не печатает и завершается или висит: Noctalia пишет лог в `$HOME/.cache/noctalia/noctalia.log`. Запустите `noctalia --diagnose`, чтобы увидеть Wayland-сокет, рендерер и загрузчик, и проверьте лог. При ненулевом коде возврата лаунчер печатает ошибку и хвост лога; если написано «another instance is already running», используйте `noctalia msg ...` или перезапустите сессию.
+- `error: Wayland socket not found`: `mango` не запущен или `WAYLAND_DISPLAY` указывает на устаревший дисплей. Запустите `mango-termux` или используйте сокет из `ls "$PREFIX/tmp"/wayland-*`.
+- Noctalia не запускается автоматически: установщик или `mango-integrate` должны оставить одну строку `exec=... noctalia` в `mics.conf`, `source=./mics.conf` в `config.conf` и `env=TERMINAL,noctalia-terminal` в `env.conf`; `--check` сообщает об отсутствующем подключении. Повторите установщик или `mango-integrate`; они идемпотентны и исправляют существующие конфиги.
 - Биндинги `noctalia msg` не работают: по умолчанию они не устанавливаются. Добавьте их в `config.conf` или подключаемый `binds.conf` при необходимости.
 - Предупреждения `--check` о `libdisplay-info.so.2` или `libvulkan_freedreno.so` не фатальны: Noctalia использует EGL, а `noctalia-exec` передаёт дочерним процессам нативный Vulkan. Установщик использует glob-шаблоны для библиотек Mesa, LLVM и ICU, поэтому обновление пакетов rootfs не требует правки скрипта.
 - Noctalia чёрная или прозрачная: проверьте, что установлен кастомный `wlroots-termux`, что `termux-compat/install-egl-kopper.sh` поставил патченный `libEGL` (в бинарнике должен быть маркер `mango-egl-kopper`) и что в `runtime.env` есть `MESA_VK_WSI_DEBUG=sw`. Затем выполните `mango-termux --restart`. Рендерер `swrast`/`llvmpipe` в `$PREFIX/tmp/mango-session.log` означает, что патченный EGL или окружение Zink не применились.

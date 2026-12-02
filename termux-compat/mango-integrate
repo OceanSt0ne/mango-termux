@@ -760,17 +760,54 @@ ensure_noctalia_autostart() {
 	local dir="$home/.config/mango"
 	local mics="$dir/mics.conf"
 	local conf="$dir/config.conf"
+	local autostart="exec=sh -c 'sleep 0.2 && exec noctalia'"
 	local tmp
 
 	[[ -x "$bin/noctalia" ]] || return 0
 	[[ -d "$dir" ]] || return 0
 
 	if [[ ! -f "$mics" ]]; then
-		printf 'exec=noctalia\n' >"$mics" 2>/dev/null || {
+		printf '%s\n' "$autostart" >"$mics" 2>/dev/null || {
 			warn "cannot create Noctalia autostart: $mics"
 			return 0
 		}
 		info "created Noctalia autostart: $mics"
+	else
+		tmp="$(mktemp "${mics}.tmp.XXXXXX" 2>/dev/null)" || {
+			warn "cannot create temporary file: $mics"
+			return 0
+		}
+		if ! awk -v line="$autostart" '
+			/^[[:space:]]*exec[[:space:]]*=[[:space:]]*.*(start-noctalia\.sh|proot-distro|\/usr\/bin\/noctalia)/ {
+				if (!seen) { print line; seen = 1 }
+				next
+			}
+			/^[[:space:]]*exec[[:space:]]*=[[:space:]]*.*noctalia/ {
+				if (!seen) { print line; seen = 1 }
+				next
+			}
+			{ print }
+			END { if (!seen) print line }
+		' "$mics" >"$tmp" 2>/dev/null; then
+			rm -f "$tmp"
+			warn "cannot rewrite: $mics"
+			return 0
+		fi
+		if cmp -s "$mics" "$tmp"; then
+			rm -f "$tmp"
+		else
+			set_mode_from "$mics" "$tmp"
+			if ! backup_once "$mics"; then
+				rm -f "$tmp"
+				return 0
+			fi
+			if ! mv "$tmp" "$mics" 2>/dev/null; then
+				rm -f "$tmp"
+				warn "cannot replace: $mics"
+				return 0
+			fi
+			info "updated Noctalia autostart: $mics"
+		fi
 	fi
 
 	[[ -f "$conf" ]] || return 0
@@ -1216,12 +1253,14 @@ if ((enable_terminals)); then
 	done < <(discover_desktop_entries)
 
 	create_terminal_configs
-	ensure_terminal_env
 fi
 
 remove_legacy_host_bridge
 install_native_noctalia
 ensure_noctalia_child_command
+if ((enable_terminals)); then
+	ensure_terminal_env
+fi
 migrate_native_noctalia
 migrate_noctalia_walls
 patch_mics_config

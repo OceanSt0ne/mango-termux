@@ -1012,13 +1012,101 @@ if [[ -n ${__EGL_VENDOR_LIBRARY_FILENAMES:-} ]]; then
   export __EGL_VENDOR_LIBRARY_FILENAMES="$__EGL_VENDOR_LIBRARY_FILENAMES"
 fi
 
-: "${WAYLAND_DISPLAY:=wayland-0}"
+# Defensive defaults: the installer writes these into runtime.env; setting them
+# here keeps a stale runtime.env from silently falling back to swrast/llvmpipe.
+: "${MESA_LOADER_DRIVER_OVERRIDE:=zink}"
+: "${GALLIUM_DRIVER:=zink}"
+: "${MESA_VK_WSI_DEBUG:=sw}"
+: "${TU_DEBUG:=noconform,sysmem}"
+: "${ZINK_DESCRIPTORS:=lazy}"
+export MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MESA_VK_WSI_DEBUG TU_DEBUG ZINK_DESCRIPTORS
+export LIBGL_ALWAYS_SOFTWARE=0
+export LIBGL_ALWAYS_INDIRECT=0
+
+if [[ -n ${NOCTALIA_EGL_DIR:-} && ! -d $NOCTALIA_EGL_DIR ]]; then
+  printf 'error: NOCTALIA_EGL_DIR does not exist: %s\n' "$NOCTALIA_EGL_DIR" >&2
+  printf '  re-run install-noctalia-termux.sh\n' >&2
+  exit 1
+fi
+if [[ -n ${NOCTALIA_EGL_VENDOR_FILENAMES:-} && ! -f $NOCTALIA_EGL_VENDOR_FILENAMES ]]; then
+  printf 'error: EGL vendor manifest not found: %s\n' "$NOCTALIA_EGL_VENDOR_FILENAMES" >&2
+  printf '  re-run install-noctalia-termux.sh\n' >&2
+  exit 1
+fi
+if [[ -n ${NOCTALIA_LIBGL_DRIVERS:-} && ! -d $NOCTALIA_LIBGL_DRIVERS ]]; then
+  printf 'error: LIBGL_DRIVERS_PATH does not exist: %s\n' "$NOCTALIA_LIBGL_DRIVERS" >&2
+  printf '  re-run install-noctalia-termux.sh\n' >&2
+  exit 1
+fi
+if [[ -n ${NOCTALIA_GBM_BACKENDS:-} && ! -d $NOCTALIA_GBM_BACKENDS ]]; then
+  printf 'error: GBM_BACKENDS_PATH does not exist: %s\n' "$NOCTALIA_GBM_BACKENDS" >&2
+  printf '  re-run install-noctalia-termux.sh\n' >&2
+  exit 1
+fi
+if [[ -n ${VK_ICD_FILENAMES:-} && ! -f $VK_ICD_FILENAMES ]]; then
+  printf 'error: Vulkan ICD not found: %s\n' "$VK_ICD_FILENAMES" >&2
+  printf '  re-run install-noctalia-termux.sh\n' >&2
+  exit 1
+fi
+if [[ ! -d ${NOCTALIA_ASSETS_DIR:-} ]]; then
+  printf 'error: Noctalia assets not found: %s\n' "${NOCTALIA_ASSETS_DIR:-<unset>}" >&2
+  printf '  re-run install-noctalia-termux.sh\n' >&2
+  exit 1
+fi
+
 : "${DISPLAY:=:0}"
-export WAYLAND_DISPLAY DISPLAY
+export DISPLAY
+
+# Wayland socket preflight: never let noctalia start into a missing or stale
+# display and exit silently.
+wayland_socket() {
+  if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+    if [[ $WAYLAND_DISPLAY == /* ]]; then
+      printf '%s\n' "$WAYLAND_DISPLAY"
+    else
+      printf '%s\n' "${XDG_RUNTIME_DIR%/}/$WAYLAND_DISPLAY"
+    fi
+  fi
+}
+
+_runtime_dir="${XDG_RUNTIME_DIR:-$PREFIX/tmp}"
+if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+  _auto_socket="$(find "$_runtime_dir" -maxdepth 1 -type s -name 'wayland-*' 2>/dev/null | sort | head -1 || true)"
+  if [[ -n $_auto_socket ]]; then
+    WAYLAND_DISPLAY="${_auto_socket##*/}"
+    export WAYLAND_DISPLAY
+  fi
+fi
+if [[ -n ${WAYLAND_DISPLAY:-} && ! -S "$(wayland_socket)" ]]; then
+  _auto_socket="$(find "$_runtime_dir" -maxdepth 1 -type s -name 'wayland-*' 2>/dev/null | sort | head -1 || true)"
+  if [[ -n $_auto_socket ]]; then
+    printf 'warning: Wayland socket %s not found; using %s\n' \
+      "$(wayland_socket)" "$_auto_socket" >&2
+    WAYLAND_DISPLAY="${_auto_socket##*/}"
+    export WAYLAND_DISPLAY
+  fi
+fi
+if [[ -z ${WAYLAND_DISPLAY:-} ]]; then
+  printf 'error: WAYLAND_DISPLAY is not set and no Wayland socket was found in %s\n' "$_runtime_dir" >&2
+  printf '  start mango-termux (open Termux:X11) and run noctalia inside the session\n' >&2
+  exit 1
+fi
+if [[ ! -S "$(wayland_socket)" ]]; then
+  printf 'error: Wayland socket not found: %s\n' "$(wayland_socket)" >&2
+  _available="$(find "$_runtime_dir" -maxdepth 1 -type s -name 'wayland-*' 2>/dev/null | sort | tr '\n' ' ' || true)"
+  if [[ -n ${_available:-} ]]; then
+    printf '  available Wayland sockets: %s\n' "$_available" >&2
+    printf '  try: WAYLAND_DISPLAY=%s noctalia\n' "${_available%% *}" >&2
+  else
+    printf '  no Wayland sockets are present; start mango-termux first\n' >&2
+  fi
+  exit 1
+fi
+unset _runtime_dir _auto_socket _available 2>/dev/null || true
 
 dbus_required=1
 case "${1:-}" in
-  --version|-v|--help|-h|msg) dbus_required=0 ;;
+  --version|-v|--help|-h|msg|--diagnose) dbus_required=0 ;;
 esac
 if ((dbus_required)) &&
    [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} && -z ${NOCTALIA_DBUS_WRAPPED:-} ]]; then
@@ -1034,6 +1122,63 @@ if ((dbus_required)) &&
   fi
 fi
 
+noctalia_log() {
+  printf '%s/noctalia/noctalia.log' "${XDG_CACHE_HOME:-$HOME/.cache}"
+}
+
+show_recent_log() {
+  local log
+  log="$(noctalia_log)"
+  if [[ -f $log ]]; then
+    printf '  recent log: %s\n' "$log" >&2
+    tail -n 20 "$log" >&2 || true
+  else
+    printf '  log file not found: %s\n' "$log" >&2
+  fi
+}
+
+print_launch_env() {
+  printf 'noctalia: WAYLAND_DISPLAY=%s socket=%s\n' \
+    "${WAYLAND_DISPLAY:-}" "$(wayland_socket)" >&2
+  printf 'noctalia: renderer=%s MESA_VK_WSI_DEBUG=%s loader=%s\n' \
+    "${MESA_LOADER_DRIVER_OVERRIDE:-?}" "${MESA_VK_WSI_DEBUG:-?}" "${NOCTALIA_LOADER:-?}" >&2
+  printf 'noctalia: rootfs=%s native=%s\n' \
+    "${NOCTALIA_ROOTFS:-?}" "${NOCTALIA_NATIVE_BIN:-?}" >&2
+}
+
+if [[ ${1:-} == "--diagnose" ]]; then
+  print_launch_env
+  exit 0
+fi
+
+run_noctalia() {
+  local rc=0 start=$SECONDS log
+  log="$(noctalia_log)"
+  if [[ ${NOCTALIA_VERBOSE:-0} == 1 ]]; then
+    print_launch_env
+  fi
+
+  "$@" &
+  local pid=$!
+  trap 'kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; exit 130' INT TERM
+  wait "$pid" || rc=$?
+  trap - INT TERM
+
+  local elapsed=$((SECONDS - start))
+  if ((rc != 0)); then
+    printf 'error: noctalia exited with status %d after %ds\n' "$rc" "$elapsed" >&2
+    show_recent_log
+    printf '  check: WAYLAND_DISPLAY=%s socket=%s, runtime.env, and the glibc loader\n' \
+      "${WAYLAND_DISPLAY:-}" "$(wayland_socket)" >&2
+    exit "$rc"
+  fi
+  if ((elapsed < 2)) && (( gui_launch == 1 )); then
+    printf 'noctalia: exited immediately (status 0); another instance may already be running.\n' >&2
+    printf '  use "noctalia msg <command>" to talk to the running shell, or check: %s\n' "$log" >&2
+  fi
+  return "$rc"
+}
+
 launch_noctalia() {
   # Must unset LD_PRELOAD (termux-exec) before exec'ing glibc binary,
   # otherwise libtermux-exec-ld-preload.so causes version conflicts with our libc.
@@ -1042,20 +1187,36 @@ launch_noctalia() {
   # inside noctalia with "library libc.so.6 not found".
   unset LD_PRELOAD
   if [[ "${NOCTALIA_DIRECT_LOADER:-1}" != "0" ]]; then
-    exec "$NOCTALIA_LOADER" --library-path "$NOCTALIA_RPATH" \
+    run_noctalia "$NOCTALIA_LOADER" --library-path "$NOCTALIA_RPATH" \
       "$NOCTALIA_ROOTFS/usr/bin/noctalia" "$@"
+    return $?
   fi
   if [[ ! -x $NOCTALIA_NATIVE_BIN ]]; then
     printf 'error: patched fallback binary not found: %s\n' "$NOCTALIA_NATIVE_BIN" >&2
     printf '  re-run install-noctalia-termux.sh\n' >&2
     exit 1
   fi
-  # Use COPIED Termux glibc loader from filtered libs dir (its origin dir becomes
-  # the default search path, avoiding raw glibc lib dir with ld scripts).
-  exec "$NOCTALIA_TERMUX_GLIBC_LIBS/ld-linux-aarch64.so.1" \
+  run_noctalia "$NOCTALIA_TERMUX_GLIBC_LIBS/ld-linux-aarch64.so.1" \
     --library-path "$NOCTALIA_TERMUX_GLIBC_LIBS:$NOCTALIA_RPATH" \
     "$NOCTALIA_NATIVE_BIN" "$@"
 }
+
+gui_launch=0
+[[ $# -eq 0 ]] && gui_launch=1
+
+# Refuse a second GUI instance instead of starting one that exits silently.
+if [[ $# -eq 0 ]]; then
+  _ipc_socket="${XDG_RUNTIME_DIR%/}/noctalia-${WAYLAND_DISPLAY}.sock"
+  if [[ -S $_ipc_socket ]]; then
+    if ! command -v pgrep >/dev/null 2>&1 ||
+       pgrep -f 'libexec/mango-termux/noctalia-native|rootfs/usr/bin/noctalia' >/dev/null 2>&1; then
+      printf 'noctalia: another instance is already running (IPC socket %s)\n' "$_ipc_socket" >&2
+      printf '  use "noctalia msg <command>" or restart the session\n' >&2
+      exit 0
+    fi
+    rm -f "$_ipc_socket" 2>/dev/null || true
+  fi
+fi
 
 if [[ $# -eq 0 ]] && command -v flock >/dev/null 2>&1; then
   signature="${MANGO_INSTANCE_SIGNATURE:-}"
@@ -1065,14 +1226,13 @@ if [[ $# -eq 0 ]] && command -v flock >/dev/null 2>&1; then
      ( : >>"$lock_file" ) 2>/dev/null; then
     lock_launch() {
       if ! flock -n 9; then
-        printf 'noctalia: another instance is already running\n'
+        printf 'noctalia: another instance is already running\n' >&2
         exit 0
       fi
       launch_noctalia
     }
-    if lock_launch 9>"$lock_file"; then
-      :
-    fi
+    lock_launch 9>"$lock_file"
+    exit $?
   fi
 fi
 
@@ -1134,6 +1294,57 @@ install_launchers() {
   info "installed launcher: $bin_mango"
   info "installed child wrapper: $bin_exec"
   info "installed terminal wrapper: $bin_terminal"
+}
+
+# Idempotently point mango's TERMINAL at noctalia-terminal, even when env.conf
+# already exists from a base mango installation.
+ensure_mango_terminal_env() {
+  local file="$HOME/.config/mango/env.conf"
+  local line="env=TERMINAL,noctalia-terminal"
+  local terminal="$PREFIX/bin/noctalia-terminal"
+  local tmp
+
+  [[ -x $terminal ]] || return 0
+  mkdir -p "${file%/*}" 2>/dev/null || return 0
+  [[ -f $file ]] && grep -qxF "$line" "$file" && return 0
+
+  tmp="$(mktemp "${file}.tmp.XXXXXX" 2>/dev/null)" || return 0
+  if [[ -f $file ]]; then
+    if ! awk -v line="$line" '
+      /^env=TERMINAL,/ {
+        if (!done) { print line; done = 1 }
+        next
+      }
+      { print }
+      END { if (!done) print line }
+    ' "$file" >"$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      return 0
+    fi
+    if cmp -s "$file" "$tmp"; then
+      rm -f "$tmp"
+      return 0
+    fi
+  else
+    printf '%s\n' "$line" >"$tmp" 2>/dev/null || {
+      rm -f "$tmp"
+      return 0
+    }
+  fi
+
+  chmod --reference="$file" "$tmp" 2>/dev/null || true
+  if [[ -f $file ]]; then
+    backup_once "$file" || {
+      rm -f "$tmp"
+      return 0
+    }
+  fi
+  if ! mv "$tmp" "$file" 2>/dev/null; then
+    rm -f "$tmp"
+    warn "cannot replace: $file"
+    return 0
+  fi
+  info "set TERMINAL env to noctalia-terminal: $file"
 }
 
 ensure_noctalia_child_command() {
@@ -1460,11 +1671,13 @@ patch_mics_config() {
   }
   if ! awk '
     /^[[:space:]]*exec[[:space:]]*=[[:space:]]*.*(start-noctalia\.sh|proot-distro|\/usr\/bin\/noctalia)/ {
-      print "exec=sh -c '\''sleep 0.2 && exec noctalia'\''"
-      seen = 1
+      if (!seen) { print "exec=sh -c '\''sleep 0.2 && exec noctalia'\''"; seen = 1 }
       next
     }
-    /^[[:space:]]*exec[[:space:]]*=/ { seen = 1 }
+    /^[[:space:]]*exec[[:space:]]*=[[:space:]]*.*noctalia/ {
+      if (!seen) { print "exec=sh -c '\''sleep 0.2 && exec noctalia'\''"; seen = 1 }
+      next
+    }
     { print }
     END { if (!seen) print "exec=sh -c '\''sleep 0.2 && exec noctalia'\''" }
   ' "$file" >"$tmp" 2>/dev/null; then
@@ -1746,6 +1959,19 @@ run_check() {
     else
       check_fail "Noctalia autostart: config.conf does not source mics.conf"
     fi
+    if grep -qE '^[[:space:]]*exec[[:space:]]*=[[:space:]]*.*noctalia' \
+         "$HOME/.config/mango/mics.conf"; then
+      check_pass "Noctalia autostart: mics.conf starts noctalia"
+    else
+      check_fail "Noctalia autostart: mics.conf has no exec=...noctalia line"
+    fi
+  fi
+
+  if [[ -f $HOME/.config/mango/env.conf ]] &&
+     grep -qxF 'env=TERMINAL,noctalia-terminal' "$HOME/.config/mango/env.conf"; then
+    check_pass "TERMINAL env: noctalia-terminal"
+  else
+    check_fail "TERMINAL env missing: $HOME/.config/mango/env.conf (rerun mango-integrate)"
   fi
 
   if [[ -f $PREFIX/bin/noctalia ]] &&
@@ -1834,10 +2060,6 @@ build_patched_cache
 install_egl_kopper
 write_runtime_env
 
-if ((do_integrate)); then
-  run_mango_integrate
-fi
-
 migrate_noctalia_dirs
 migrate_walls_and_settings
 patch_start_shim
@@ -1845,6 +2067,10 @@ patch_mics_config
 ensure_mics_source
 install_launchers
 ensure_noctalia_child_command
+ensure_mango_terminal_env
+if ((do_integrate)); then
+  run_mango_integrate
+fi
 disable_noctalia_auto_fetch
 ensure_noctalia_bar_reserve
 warm_caches
