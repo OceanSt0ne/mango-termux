@@ -412,6 +412,12 @@ Noctalia becomes black or transparent.
   (`$NOCTALIA_ROOTFS/usr/lib/libEGL_mesa.so.0.0.0`, original backup
   `$NOCTALIA_ROOTFS/root/libEGL_mesa.so.0.0.0.orig`). The patch keeps `driver_name="zink"` and
   enables kopper in the Wayland swrast fallback, so Zink presents through Vulkan WSI.
+- The installer also copies the patched lib to
+  `$PREFIX/libexec/mango-termux/rootfs-libs/libEGL_mesa.so.0` and points
+  `NOCTALIA_EGL_MANIFEST`/`__EGL_VENDOR_LIBRARY_FILENAMES` at the private manifest, so the glibc
+  process never loads an unpatched rootfs or stock `libEGL_mesa`.
+- If no Turnip ICD is present, the wrapper selects `lvp_icd` with `LIBGL_ALWAYS_SOFTWARE=1` and a
+  warning. On an EGL failure it prints the private libEGL, manifest, Vulkan ICD, and repair commands.
 - Kopper's native Vulkan WSI path crashes on KGSL Turnip (`SIGBUS` in
   `vkCreateWaylandSurfaceKHR`/`vkCreateSwapchainKHR`). `MESA_VK_WSI_DEBUG=sw` selects Mesa's software
   WSI *presentation* path: rendering stays on Zink/Turnip on the GPU, and only the final image is
@@ -619,6 +625,10 @@ Common issues:
   `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno`, and
   Mesa in the rootfs with `proot-distro login archlinuxarm -- pacman -S mesa`.
 - `fatal: could not locate library assets`: rerun `./install-noctalia-termux.sh`; verify that `$PREFIX/glibc/lib/assets` and `$PREFIX/glibc/share/noctalia/assets` point to `$ROOTFS/usr/share/noctalia/assets`. Noctalia 5.6 ignores `NOCTALIA_ASSETS_DIR` for this lookup.
+- `fatal: eglInitialize failed` or `eglGetDisplay failed`: the wrapper prints the private libEGL,
+  EGL manifest, Vulkan ICD, and repair commands. Verify that `NOCTALIA_EGL_LIB` contains
+  `mango-egl-kopper`, then rerun `./install-noctalia-termux.sh --force --no-integrate`. Without a
+  Turnip ICD the wrapper uses `lvp_icd` with a software fallback warning.
 - `noctalia` prints nothing and exits or hangs: Noctalia logs to `$HOME/.cache/noctalia/noctalia.log`.
   Run `noctalia --diagnose` and check the log. The wrapper prints an error plus the log tail on a
   non-zero exit; "another instance is already running" means use `noctalia msg ...` or restart the

@@ -40,7 +40,7 @@ Noctalia полностью опциональна. MangoWM устанавлив
 - `MESA_VK_WSI_DEBUG=sw` в `$PREFIX/libexec/mango-termux/runtime.env`, а также `MANGO_NO_DMABUF=0` и `WLR_SHM_8BIT_ONLY=1`, которые экспортирует `run-mango.sh` (см. раздел 5.1).
 - Пригодный rootfs с файлами `usr/bin/noctalia`, `lib/ld-linux-aarch64.so.1`, `usr/lib/libstdc++.so.6` и `usr/share/noctalia/assets`; все четыре обязательны.
 - Загрузчик glibc Termux по пути `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, который предоставляет пакет `glibc-runner` (`apt install glibc-repo && apt update && apt install glibc-runner`). Установщик сначала проверяет системный загрузчик, а затем копирует его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/`; отсутствие приватной копии ошибкой не считается. Если системного загрузчика нет, установщик завершается с `Termux glibc loader missing ...`; `--check` сообщает `FAIL: Termux loader missing`. `patchelf` необязателен: прямому режиму не нужен патченный бинарник.
-- Termux `mesa` (`$PREFIX/lib/dri/zink_dri.so`) и `mesa-vulkan-icd-freedreno` (`$PREFIX/lib/libvulkan_freedreno.so`); при необходимости сначала установите `x11-repo` и `tur-repo`.
+- Termux `mesa` и Vulkan ICD (`mesa-vulkan-icd-freedreno`; `mesa-vulkan-icd-swrast` — резервный). Установщик сам ставит недостающие `mesa`/Turnip/repo/`glibc-runner`; `NOCTALIA_SKIP_DEPS=1` отключает автоустановку.
 - Терминал для `noctalia-terminal`: рекомендуется `foot`, запасные варианты — `kitty` и `ghostty`. Без него `runInTerminal` в Noctalia завершается с `noctalia-terminal: no supported terminal found in $PREFIX/bin`.
 - D-Bus необязателен. Отсутствие сессионной шины не фатально; если `DBUS_SESSION_BUS_ADDRESS` не задан, а `dbus-run-session` доступен, обычный запуск перезапускается в нативной сессионной шине Termux.
 
@@ -150,9 +150,19 @@ exec "$NOCTALIA_LOADER" --library-path "$NOCTALIA_RPATH" \
 
 Установщик проверяет системный загрузчик (`$PREFIX/glibc/lib/ld-linux-aarch64.so.1`) и копирует
 его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/` вместе со ссылками на базовые библиотеки
-glibc. Он также проверяет маркер патченного `libEGL` и версию Mesa в rootfs. Если нативного glibc
-Turnip нет, используется Mesa из rootfs; Turnip в rootfs должен быть собран с поддержкой KGSL
-(`termux-compat/build-arch-turnip.sh`), иначе Noctalia может уйти в `llvmpipe`.
+glibc. Кроме того, он копирует патченный prebuilt в
+`$PREFIX/libexec/mango-termux/rootfs-libs/libEGL_mesa.so.0`, пишет
+`$PREFIX/libexec/mango-termux/egl_vendor.d/50_mesa.json` и задаёт
+`NOCTALIA_EGL_LIB`/`NOCTALIA_EGL_MANIFEST` в `runtime.env`. Враппер экспортирует
+`__EGL_VENDOR_LIBRARY_FILENAMES` из этого приватного манифеста, поэтому glibc-процесс никогда не
+загружает непатченный `libEGL_mesa` из rootfs или стока (это и вызывает
+`fatal: eglInitialize failed`).
+
+Если нативного glibc Turnip нет, используется Mesa из rootfs; Turnip в rootfs должен быть собран с
+поддержкой KGSL (`termux-compat/build-arch-turnip.sh`). Если Turnip ICD нет вообще, враппер выбирает
+`lvp_icd` и ставит `LIBGL_ALWAYS_SOFTWARE=1`/`MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` с предупреждением,
+чтобы Noctalia запускалась. При ошибке инициализации EGL враппер печатает пути EGL/Vulkan, наличие
+маркера `mango-egl-kopper`, манифест и команды починки.
 
 Prebuilt-`libEGL` линкуется с точным именем `libgallium-*` из rootfs; если обновление Mesa меняет
 soname, установщик сообщает о несовпадении версии. Пересоберите prebuilt или закрепите
@@ -212,7 +222,7 @@ command -v foot kitty ghostty firefox fish
 
 ## 8. Проверка
 
-- `./install-noctalia-termux.sh --check` печатает строки `OK:` и `FAIL:` и проверяет системный загрузчик Termux (и приватную копию, если она есть), Mesa Zink, Freedreno Vulkan ICD, EGL в rootfs, маркер патченного `libEGL`, `libstdc++` в rootfs, приватные ссылки, ссылки на ресурсы, манифест EGL, Vulkan ICD при наличии, `libxml2.so.2`, лаунчеры и их побайтовую идентичность, `noctalia-exec`, нативный `XDG_DATA_DIRS`, `runtime.env`, подключение автозапуска `mics.conf` и `mango-integrate --check`.
+- `./install-noctalia-termux.sh --check` печатает строки `OK:` и `FAIL:` и проверяет системный загрузчик Termux (и приватную копию, если она есть), Mesa Zink, рабочий Vulkan ICD, EGL в rootfs, маркер патченного `libEGL`, приватный патченный `libEGL`/EGL-манифест, `libstdc++` в rootfs, приватные ссылки, ссылки на ресурсы, манифест EGL, Vulkan ICD при наличии, `libxml2.so.2`, лаунчеры и их побайтовую идентичность, `noctalia-exec`, нативный `XDG_DATA_DIRS`, `runtime.env`, подключение автозапуска `mics.conf` и `mango-integrate --check`.
 - Отсутствие `libdisplay-info.so.2` или `libvulkan_freedreno.so` в rootfs выводится как необязательное предупреждение, а не ошибка: Noctalia использует EGL, а `noctalia-exec` передаёт дочерним процессам нативный Vulkan.
 - `mango-integrate --check` только читает файлы и завершается с ненулевым кодом при отсутствии обёрток или патченных записей. Отдельная проверка `./install-noctalia-termux.sh --check` сообщает об отсутствии `patchelf` как `FAIL: patchelf not found (patched fallback unavailable)`; прямой режим работает и без него.
 - `"$PREFIX/bin/noctalia" --version` печатает установленную версию без запущенной сессии, а `pgrep -af` должен показывать один нативный процесс `noctalia` или `noctalia-native` и не показывать `proot`.
@@ -238,6 +248,7 @@ grep -n '^env=TERMINAL,noctalia-terminal$' "$HOME/.config/mango/env.conf"
 
 ## 9. Устранение неполадок
 
+- `fatal: eglInitialize failed` или `eglGetDisplay failed`: враппер печатает приватный libEGL, EGL-манифест, Vulkan ICD и команды починки. Проверьте, что `NOCTALIA_EGL_LIB` содержит `mango-egl-kopper`, и повторите `./install-noctalia-termux.sh --force --no-integrate`. Без Turnip ICD враппер использует `lvp_icd` с программным fallback.
 - `FAIL: no usable Noctalia rootfs found` означает, что ни одно дерево не прошло проверку: укажите `--rootfs`, задайте `NOCTALIA_ROOTFS` или разрешите автоматический bootstrap.
 - `FAIL: rootfs is not usable` и `FAIL: NOCTALIA_ROOTFS is not usable` означают отсутствие обязательного файла rootfs.
 - `FAIL: Termux loader missing` или `Termux glibc loader not found` означают отсутствие системного загрузчика; установите его командой `apt install glibc-repo && apt update && apt install glibc-runner` и повторите установщик. Если `glibc-runner` уже установлен, обновите репозиторий: старый установщик проверял приватную копию до её создания; текущий сначала проверяет `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, а затем копирует его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/`.
