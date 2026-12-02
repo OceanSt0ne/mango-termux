@@ -311,6 +311,23 @@ Mango searches for a config in this order:
 
 `config.conf` and `config.toml` are alternative formats; `config.conf` is the installed default on Termux. Modular configs are supported with `source=./file.conf`; common split files are `binds.conf`, `env.conf`, `input.conf`, `mics.conf`, `monitors.conf`, `windows.conf`, `animations.conf`, `layouts.conf`, and `tags.conf`.
 
+To change the resolution of the Termux:X11 output, add a `monitor_rule` line to
+`$HOME/.config/mango/monitors.conf` (or `config.conf`). The nested X11 output is usually named
+`X11-<number>`, so match it by regex:
+
+```ini
+monitor_rule=name:X11-.*,width:<value>,height:<value>,refresh:<value>,x:<value>,y:<value>,scale:<value>,custom:<value>
+```
+
+For example, a 2712x1220 output at 60 Hz with scale 1 and normal (non-custom) mode:
+
+```ini
+monitor_rule=name:X11-.*,width:2712,height:1220,refresh:60,x:0,y:0,scale:1,custom:0
+```
+
+Then reload with `Super+R` or restart the session with `mango-termux --restart`. `custom:1` asks for
+a custom mode and is not supported by every output; if the screen goes black, set `custom:0`.
+
 Reload the shipped default with `Super+R`. User configs may remap it. The mobile 2K profile enables window blur and floating-window shadows, but keeps full-screen layer blur and layer shadows disabled:
 
 ```ini
