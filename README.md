@@ -46,9 +46,16 @@ Limitations:
 - Termux, the Termux:X11 app, and the `termux-x11-nightly` package.
 - No PRoot, systemd, udev, libinput, or DRM/KMS is required.
 - Bundled `scenefx` 0.5 sources are pre-patched; scenefx is not available as a Termux package.
-- The `wlroots` 0.20 package is required.
+- `wlroots` 0.20 is required for MangoWM. The stock Termux package is enough for MangoWM and for `build-termux.sh`.
 - Private KGSL Mesa 27 is optional, but required for hardware GL in session clients.
-- Native Noctalia 5.6.x additionally needs `glibc-runner` (the Termux glibc loader), `proot-distro` for rootfs bootstrap and package updates, and a terminal such as `foot` for `runInTerminal`.
+- Native Noctalia 5.6.x is fully optional and is installed separately, on top of MangoWM. It additionally needs:
+  - the custom [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) fork (swapchain cap 8,
+    X11 buffer release without DRI3, 8-bit `wl_shm`, wider Xwayland range);
+  - the patched Mesa `libEGL` installed by `termux-compat/install-egl-kopper.sh` (prebuilt
+    `termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt`, patch
+    `termux-compat/patches/mesa-wayland-kopper-zink.patch`);
+  - `glibc-runner` (the Termux glibc loader), `proot-distro` for rootfs bootstrap and package
+    updates, and a terminal such as `foot` for `runInTerminal`.
 
 Install the build dependencies:
 
@@ -86,6 +93,11 @@ The supported path is `./build-termux.sh`. The script:
 - installs the private Freedreno/KGSL Mesa 27 stack when `/dev/kgsl-3d0` exists;
 - runs `mango-integrate`, installs the Firefox wrapper, and installs the native Noctalia launcher when a usable rootfs is found.
 
+Noctalia is optional. `build-termux.sh` may install a Noctalia launcher when it finds a usable rootfs,
+but the full Noctalia stack requires the separate `./install-noctalia-termux.sh` step, the custom
+wlroots-termux, and the patched `libEGL` (see section 8 and
+[TERMUX_NOCTALIA.md](TERMUX_NOCTALIA.md)). MangoWM alone works on the stock wlroots package.
+
 Build-time variables:
 
 - `PREFIX` — Termux prefix; default `/data/data/com.termux/files/usr`.
@@ -118,6 +130,25 @@ mango-termux
 mango-termux --restart
 MANGO_TERMUX_RENDERER=ahb mango-termux
 MANGO_TERMUX_RENDERER=pixman mango-termux
+```
+
+MangoWM alone is ready after the first command. Noctalia is a separate optional step:
+
+```bash
+./install-noctalia-termux.sh
+mango-termux --restart
+```
+
+Before installing Noctalia, also install the custom wlroots-termux and confirm that the patched
+`libEGL` was installed (the installer runs `termux-compat/install-egl-kopper.sh`). See section 8.
+
+The launcher prints `Waiting for Termux:X11 to resize to full screen ...` while it waits for the
+Android app to resize the X11 output; a few seconds is normal. If it does not finish, bring the
+Termux:X11 app to full screen and use `mango-termux --restart`. Verify the renderer with:
+
+```bash
+grep -a 'zink Vulkan' "$PREFIX/tmp/mango-session.log" | tail -1
+grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
 ```
 
 On 2K displays, enable window blur only with the optimized path and no more than two passes. The mobile 2K defaults from `assets/config.conf` are `blur=1`, `blur_optimized=1`, `blur_params_num_passes = 2`, `blur_params_radius = 4`; more passes or layer blur cause FPS drops on Adreno 735 (see section 10).
@@ -153,6 +184,13 @@ If the session does not appear, check the Termux:X11 app and the launcher log at
 | `NOCTALIA_ROOTFS` | auto | Rootfs used by the native Noctalia installer |
 | `MESA_SHADER_CACHE_DIR` | `$HOME/.cache/mesa_shader_cache_noctalia` | Mesa shader cache directory used by `mango-noctalia` |
 | `MESA_SHADER_CACHE_MAX_SIZE` | `268435456` (256 MB) | Maximum Mesa shader cache size in bytes |
+| `MANGO_NO_DMABUF` | `0` | Boolean: `0/false/no/off` keeps `zwp_linux_dmabuf_v1`; truthy disables it |
+| `WLR_SHM_8BIT_ONLY` | `1` | Restrict `wl_shm` to 8-bit `ARGB8888`/`XRGB8888` |
+| `MESA_VK_WSI_DEBUG` | `sw` in Noctalia `runtime.env` | Mesa Vulkan WSI presentation override |
+
+`run-mango.sh` always exports `MANGO_NO_DMABUF=0` and `WLR_SHM_8BIT_ONLY=1` for the compositor
+session. Noctalia's `runtime.env` sets `MESA_VK_WSI_DEBUG=sw`; it affects only Noctalia and its
+children, not the compositor.
 
 `TERMINAL` and the `XKB_*` defaults are set automatically; override them only when necessary.
 
@@ -243,6 +281,27 @@ The private KGSL stack is installed by `termux-compat/install-freedreno-kgsl.sh`
 
 AHB caveat: Termux:X11 presents through SHM copies, so AHB removes GPU and driver limits but does not eliminate the copy to the Android surface.
 
+### 7.1 Noctalia graphics stack (Adreno / KGSL / Turnip / Zink)
+
+Noctalia uses the Arch rootfs Mesa with Zink on Freedreno Vulkan (Turnip). On this Android device
+`/dev/dri/renderD128` is not accessible, so Mesa's Wayland EGL cannot initialize the DRM path and
+stock Mesa falls back to `swrast`, which presents through `wl_shm` and never shows Zink's image:
+Noctalia becomes black or transparent.
+
+- `termux-compat/install-egl-kopper.sh` installs a patched `libEGL` into the rootfs
+  (`$NOCTALIA_ROOTFS/usr/lib/libEGL_mesa.so.0.0.0`, original backup
+  `$NOCTALIA_ROOTFS/root/libEGL_mesa.so.0.0.0.orig`). The patch keeps `driver_name="zink"` and
+  enables kopper in the Wayland swrast fallback, so Zink presents through Vulkan WSI.
+- Kopper's native Vulkan WSI path crashes on KGSL Turnip (`SIGBUS` in
+  `vkCreateWaylandSurfaceKHR`/`vkCreateSwapchainKHR`). `MESA_VK_WSI_DEBUG=sw` selects Mesa's software
+  WSI *presentation* path: rendering stays on Zink/Turnip on the GPU, and only the final image is
+  copied to `wl_shm`. It does not enable `llvmpipe`/`softpipe`.
+- `runtime.env` sets `MESA_LOADER_DRIVER_OVERRIDE=zink`, `GALLIUM_DRIVER=zink`,
+  `TU_DEBUG=noconform,sysmem`, `LIBGL_ALWAYS_SOFTWARE=0`, and `MESA_VK_WSI_DEBUG=sw`.
+- The compositor itself uses the native bionic KGSL stack; `MANGO_NO_DMABUF=0` and
+  `WLR_SHM_8BIT_ONLY=1` are compositor-session variables, not Noctalia variables.
+- The custom `wlroots-termux` fork is required for a stable output swapchain; see section 8.
+
 Rendering performance:
 
 - Optimized blur (`blur_optimized=1`) caches the wallpaper texture and re-renders it only on partial damage. Window open animations keep blur strength constant (`wlr_scene_blur_set_strength(c->blur, 1.0f)`) and fade with alpha only, so the optimized blur is not invalidated per frame.
@@ -257,6 +316,40 @@ Xwayland:
 - X11 apps usually see `DISPLAY=:1`; the outer Termux:X11 root is `:0`.
 
 ## 8. Native Noctalia
+
+Noctalia is optional. MangoWM is installed and works on its own (section 3); skip this section unless
+you want the Noctalia shell. MangoWM alone works on the stock Termux `wlroots` and does not need the
+patched `libEGL`.
+
+Install MangoWM first and verify that `mango-termux` opens a desktop. Then install the custom
+[wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) fork:
+
+```bash
+git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
+cd ~/wlroots-termux
+meson setup build --prefix="$PREFIX" \
+  -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
+  -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
+ninja -C build && ninja -C build install
+```
+
+The fork raises `WLR_SWAPCHAIN_CAP` from 4 to 8, releases X11 buffers immediately when DRI3 is
+unavailable, restricts `wl_shm` to 8-bit formats, and widens the Xwayland display range. Stock
+wlroots is enough for MangoWM alone; roll back with `apt install --reinstall wlroots`.
+
+Then run the Noctalia installer:
+
+```bash
+./install-noctalia-termux.sh
+mango-termux --restart
+```
+
+The installer also runs `termux-compat/install-egl-kopper.sh`, which installs the patched prebuilt
+`libEGL` (`termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt`, source patch
+`termux-compat/patches/mesa-wayland-kopper-zink.patch`), and writes `MESA_VK_WSI_DEBUG=sw` into
+`runtime.env`. To restore the original rootfs `libEGL`, copy
+`$NOCTALIA_ROOTFS/root/libEGL_mesa.so.0.0.0.orig` back to
+`$NOCTALIA_ROOTFS/usr/lib/libEGL_mesa.so.0.0.0`.
 
 Noctalia 5.6.x runs natively in Termux with the Termux glibc loader. The Arch rootfs supplies the Noctalia binary, runtime libraries, and assets. Noctalia 5.6 is not a Qt/QML application; PRoot is used only for optional rootfs bootstrap and package setup, never at runtime.
 
@@ -274,6 +367,8 @@ The installer requires `glibc-runner` and exits with an `apt install glibc-runne
 - uses `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`;
 - creates a patched fallback cache with `patchelf` when possible;
 - writes `runtime.env`;
+- installs the patched rootfs `libEGL` via `termux-compat/install-egl-kopper.sh` and writes
+  `MESA_VK_WSI_DEBUG=sw` into `runtime.env`;
 - links `$ROOTFS/usr/share/noctalia/assets` to `$PREFIX/glibc/lib/assets`, `$PREFIX/glibc/share/noctalia/assets`, and the private runtime equivalents; Noctalia 5.6 resolves its bundle relative to the loader, so these links are required;
 - creates `mics.conf` with `exec=noctalia` and ensures `config.conf` contains `source=./mics.conf`;
 - installs the `noctalia` and `mango-noctalia` launchers;
@@ -302,6 +397,13 @@ Noctalia settings for this port:
 
 The `mango-noctalia` launcher keeps the Mesa shader cache enabled for Noctalia and its children: it exports `MESA_SHADER_CACHE_DIR=$HOME/.cache/mesa_shader_cache_noctalia` and `MESA_SHADER_CACHE_MAX_SIZE=268435456` (256 MB), and unsets `MESA_SHADER_CACHE_DISABLE`, `MESA_GLSL_CACHE_DISABLE`, and `MESA_GLSL_VERSION_OVERRIDE`.
 
+The graphics stack is described in section 7.1: the patched `libEGL` keeps Zink/kopper, and
+`MESA_VK_WSI_DEBUG=sw` avoids the KGSL Turnip WSI `SIGBUS` while keeping GPU rendering. Verify with
+`grep -a 'zink Vulkan' "$PREFIX/tmp/mango-session.log"`; there must be no `llvmpipe`. The launcher
+prints `Waiting for Termux:X11 to resize to full screen ...` while the Android app resizes the
+output; wait a few seconds, and if it never finishes, bring Termux:X11 to full screen and run
+`mango-termux --restart`.
+
 After changes, run `mango-integrate --check` and `mango-termux --restart`.
 
 ## 9. Integrations and Helper Scripts
@@ -317,6 +419,10 @@ Helper scripts:
 - `termux-compat/install-benchmark-fixes.sh` — native glmark2 wrappers and glibc vkmark/assimp/Turnip fixes.
 - `termux-compat/build-arch-turnip.sh` — Arch rootfs Turnip build for vkmark; optional, benchmark-only, and not part of the normal runtime.
 - `termux-compat/fix-mango-config.sh` — config key migration.
+- `termux-compat/install-egl-kopper.sh` — installs the patched rootfs `libEGL` for Noctalia
+  (kopper/Zink presentation); idempotent, supports `--force`.
+- `termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt` — prebuilt patched `libEGL`.
+- `termux-compat/patches/mesa-wayland-kopper-zink.patch` — source patch for the `libEGL` change.
 - `termux-compat/scenefx-termux.patch` — bundled scenefx AHB/Termux patch.
 - `termux-compat/mango-*`, `termux-compat/noctalia-*` — installed launchers and helpers.
 
@@ -324,6 +430,7 @@ Helper scripts:
 mango-integrate
 mango-integrate --check
 mango-integrate --no-firefox --quiet
+./termux-compat/install-egl-kopper.sh "$NOCTALIA_ROOTFS"
 apt install glmark2 libjpeg-turbo patchelf binutils
 ./termux-compat/install-benchmark-fixes.sh
 ./termux-compat/build-arch-turnip.sh
@@ -349,6 +456,16 @@ Common issues:
 - `gbm.h` missing: `apt install mesa-dev`.
 - Termux:X11 not reachable: open the app, run `mango-x11-check`, and read `$PREFIX/tmp/termux-x11.log`.
 - llvmpipe or no effects: install the KGSL stack, verify `$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so`, then run `mango-termux --restart`.
+- Noctalia is black or transparent: verify the custom wlroots-termux, the patched `libEGL` marker
+  (`grep -aq mango-egl-kopper "$NOCTALIA_ROOTFS/usr/lib/libEGL_mesa.so.0.0.0"`), and
+  `MESA_VK_WSI_DEBUG=sw` in `runtime.env`; then run `mango-termux --restart`. A `swrast`/`llvmpipe`
+  renderer in `$PREFIX/tmp/mango-session.log` means the patched EGL or Zink environment was not applied.
+- `No free output buffer slot` with a large wallpaper: install the custom wlroots-termux (cap 8) and
+  use a static wallpaper scaled to the output.
+- `Waiting for Termux:X11 to resize to full screen ...` does not finish: bring the Termux:X11 app to
+  full screen and run `mango-termux --restart`.
+- Rollback Noctalia graphics changes: `apt install --reinstall wlroots`; restore the rootfs `libEGL`
+  from `$NOCTALIA_ROOTFS/root/libEGL_mesa.so.0.0.0.orig` if needed. MangoWM alone needs neither.
 - FPS drop when opening windows: blur re-renders at high pass counts. Use the mobile 2K default `blur=1 blur_optimized=1 blur_params_num_passes=2` (`blur_params_radius = 4`), or disable blur entirely with `blur=0` / `blur_layer=0` and reload with `Super+R`.
 - Nested Xwayland dies or an X11 GL client aborts: keep `MANGO_XWAYLAND_GLAMOR=0` (default) and do not force glamor.
 - 3D games with a locked cursor (Minecraft/LWJGL/GLFW) spin, snap to ±90°, or stop rotating at the screen edge: keep Termux:X11 in trackpad mode with `MANGO_X11_INPUT_PREFS=touchMode:1` (the default) and restart with `mango-termux --restart`. While the cursor is locked, MangoWM recenters the host pointer automatically, so rotation is unlimited. `touchMode` values 2 and 3 send absolute touch coordinates and break pointer lock. Inspect or override the live values with `termux-x11-preference list` and `termux-x11-preference touchMode:1`. Pointer-warp confirmation before recentering (`37fa059`) and the pointer-lock camera-spin fix on nested X11 (`95fd8d4`) are included in this port.
@@ -370,5 +487,7 @@ Rebuild and restart with `./build-termux.sh && mango-termux --restart`.
 - [README.md](README.md) / [README_ru.md](README_ru.md) — current bilingual overview.
 - [TERMUX_NOCTALIA.md](TERMUX_NOCTALIA.md) / [TERMUX_NOCTALIA_ru.md](TERMUX_NOCTALIA_ru.md) — detailed native Noctalia setup, runtime, verification, and troubleshooting guide; the installer remains canonical.
 - [docs/](docs/index.md) — upstream MangoWM configuration documentation: bindings, configuration, visuals, window management, and patches.
+- [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) — the fork required by Noctalia;
+  MangoWM alone works on stock Termux `wlroots`.
 - Upstream project: [mangowm/mango](https://github.com/mangowm/mango)
 - License: see [LICENSE](LICENSE).
