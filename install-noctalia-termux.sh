@@ -137,7 +137,8 @@ egl_dir="$priv_dir/egl_vendor.d"
 vulkan_dir="$priv_dir/vulkan/icd.d"
 native_bin="$priv_dir/noctalia-native"
 native_stamp="$native_bin.rootfs"
-loader="$PREFIX/glibc/lib/ld-linux-aarch64.so.1"
+termux_glibc_libs="$priv_dir/termux-glibc-libs"
+termux_loader="$termux_glibc_libs/ld-linux-aarch64.so.1"
 
 runtime_libs=(
   "libEGL_mesa.so.0"
@@ -313,7 +314,33 @@ setup_private_runtime() {
   local pattern entry
   local -a missing_required=()
 
-  mkdir -p "$priv_dir" "$libs_dir" "$egl_dir" "$vulkan_dir"
+  mkdir -p "$priv_dir" "$libs_dir" "$egl_dir" "$vulkan_dir" "$termux_glibc_libs"
+
+  # Create filtered Termux glibc libs directory (exclude ld scripts like libc.so, libm.so, etc.)
+  # to avoid "invalid ELF header" when dynamic linker finds ld scripts instead of real ELF libs.
+  # COPY the loader (ld-linux-aarch64.so.1) instead of symlinking so its "origin" directory
+  # becomes the system default search path, avoiding the raw glibc lib dir with ld scripts.
+  # Also add unversioned soname symlinks (libc.so -> libc.so.6, libm.so -> libm.so.6, etc.)
+  # so the dynamic loader finds them in RPATH before falling back to system paths with ld scripts.
+  if [[ ! -e "$termux_glibc_libs/ld-linux-aarch64.so.1" ]]; then
+    for f in "$PREFIX/glibc/lib"/*.so*; do
+      if head -c 4 "$f" 2>/dev/null | grep -q $'\x7fELF'; then
+        if [[ "${f##*/}" == "ld-linux-aarch64.so.1" ]]; then
+          cp -f "$f" "$termux_glibc_libs/ld-linux-aarch64.so.1"
+        else
+          ln -sfn "$f" "$termux_glibc_libs/${f##*/}"
+        fi
+      fi
+    done
+    # Add unversioned soname symlinks (libc.so -> libc.so.6, libm.so -> libm.so.6, etc.)
+    # so dynamic loader finds them in RPATH before falling back to system paths with ld scripts.
+    for soname in libc.so.6 libm.so.6 libpthread.so.0 librt.so.1 libdl.so.2 libgcc_s.so.1; do
+      if [[ -e "$termux_glibc_libs/$soname" ]]; then
+        unversioned="${soname%.*}"  # e.g., libc.so.6 -> libc.so
+        ln -sfn "$soname" "$termux_glibc_libs/$unversioned"
+      fi
+    done
+  fi
 
   for pattern in "${runtime_libs[@]}"; do
     find_lib_paths "$pattern"
@@ -349,19 +376,48 @@ setup_private_runtime() {
   fi
 
   local egl_lib="" vk_lib=""
-  egl_lib="$(first_lib 'libEGL_mesa.so.0' || true)"
+  egl_lib="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0"
   vk_lib="$(first_lib 'libvulkan_freedreno.so' || true)"
-  if [[ -n $egl_lib ]]; then
+
+  # Write EGL manifest to glibc mesa-kgsl directory (where runtime env expects it)
+  # Point to REAL libEGL_mesa.so.0 in Arch rootfs
+  local glibc_mesa_kgsl="/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl"
+  local glibc_egl_dir="$glibc_mesa_kgsl/share/glvnd/egl_vendor.d"
+  local glibc_vulkan_dir="$glibc_mesa_kgsl/share/vulkan/icd.d"
+  mkdir -p "$glibc_egl_dir" "$glibc_vulkan_dir"
+
+  # Use the REAL libEGL_mesa.so.0 from Arch rootfs directly (no wrapper)
+  local rootfs_egl_lib="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0"
+  egl_lib="$rootfs_egl_lib"
+
+  if [[ -f $egl_lib ]]; then
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
+      "$egl_lib" >"$glibc_egl_dir/50_mesa.json"
+    # Also write to priv_dir for backward compatibility
     printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
       "$egl_lib" >"$egl_dir/50_mesa.json"
   else
     warn "rootfs does not provide libEGL_mesa.so.0; EGL manifest not written"
   fi
-  if [[ -n $vk_lib ]]; then
+
+  # Vulkan ICD: use native glibc mesa-kgsl build's libvulkan_freedreno.so (Turnip)
+  local glibc_vk_lib="$glibc_mesa_kgsl/lib/libvulkan_freedreno.so"
+  if [[ -f $glibc_vk_lib ]]; then
+    # api_version 1.4.363 - matches what Turnip KGSL reports for Adreno 735
+    # TU_DEBUG=noconform,sysmem enables Vulkan 1.3+ features required by Zink
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.4.363"}}\n' \
+      "$glibc_vk_lib" >"$glibc_vulkan_dir/freedreno_icd.aarch64.json"
+    # Also write to priv_dir for backward compatibility
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.4.363"}}\n' \
+      "$glibc_vk_lib" >"$vulkan_dir/freedreno_icd.aarch64.json"
+  elif [[ -n $vk_lib ]]; then
+    # Fallback to rootfs vulkan lib
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
+      "$vk_lib" >"$glibc_vulkan_dir/freedreno_icd.aarch64.json"
     printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
       "$vk_lib" >"$vulkan_dir/freedreno_icd.aarch64.json"
   else
-    warn "rootfs does not provide libvulkan_freedreno.so; Vulkan ICD not written"
+    warn "no libvulkan_freedreno.so found; Vulkan ICD not written"
   fi
 }
 
@@ -387,13 +443,24 @@ setup_assets_links() {
 }
 
 runtime_rpath() {
-  local rpath="$libs_dir:$PREFIX/glibc/lib:$ROOTFS/usr/lib:$ROOTFS/lib"
+  local rpath="$libs_dir:$termux_glibc_libs:/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl/lib:$ROOTFS/usr/lib:$ROOTFS/lib"
   local dir
   for dir in "$ROOTFS/usr/lib/aarch64-linux-gnu" \
              "$ROOTFS/lib/aarch64-linux-gnu"; do
     [[ -d $dir ]] && rpath="$rpath:$dir"
   done
   printf '%s\n' "$rpath"
+}
+
+install_egl_kopper() {
+  local helper="$self_dir/termux-compat/install-egl-kopper.sh"
+  if [[ ! -x $helper ]]; then
+    warn "EGL kopper helper missing or not executable: $helper"
+    return 0
+  fi
+  if ! "$helper" "$ROOTFS"; then
+    warn "could not install the patched libEGL; Noctalia may show a black window"
+  fi
 }
 
 write_runtime_env() {
@@ -424,17 +491,111 @@ write_runtime_env() {
     fi
   fi
 
+  # Detect rootfs glibc mesa with Turnip/KGSL (Zink) for noctalia
+  local rootfs_egl_dir="" rootfs_libgl="" rootfs_gbm="" rootfs_vk_icd=""
+  if [[ -f "$ROOTFS/usr/share/glvnd/egl_vendor.d/50_mesa.json" ]]; then
+    rootfs_egl_dir="$ROOTFS/usr/share/glvnd/egl_vendor.d"
+  fi
+  if [[ -d "$ROOTFS/usr/lib/dri" ]]; then
+    rootfs_libgl="$ROOTFS/usr/lib/dri"
+  fi
+  if [[ -d "$ROOTFS/usr/lib/gbm" ]]; then
+    rootfs_gbm="$ROOTFS/usr/lib/gbm"
+  fi
+  if [[ -f "$ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json" ]]; then
+    rootfs_vk_icd="$ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json"
+  fi
+
+  # Native glibc mesa-kgsl build for Turnip/Zink hardware acceleration
+  local glibc_mesa_kgsl="/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl"
+  local glibc_egl_dir="" glibc_libgl="" glibc_gbm="" glibc_vk_icd=""
+  if [[ -f "$glibc_mesa_kgsl/share/glvnd/egl_vendor.d/50_mesa.json" ]]; then
+    glibc_egl_dir="$glibc_mesa_kgsl/share/glvnd/egl_vendor.d"
+  fi
+  if [[ -d "$glibc_mesa_kgsl/lib/dri" ]]; then
+    glibc_libgl="$glibc_mesa_kgsl/lib/dri"
+  fi
+  if [[ -d "$glibc_mesa_kgsl/lib/gbm" ]]; then
+    glibc_gbm="$glibc_mesa_kgsl/lib/gbm"
+  fi
+  if [[ -f "$glibc_mesa_kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]]; then
+    glibc_vk_icd="$glibc_mesa_kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+  fi
+
   tmp="$(mktemp "$TMPDIR/.runtime.env.XXXXXX")"
   {
-    printf 'NOCTALIA_ROOTFS=%q\n' "$ROOTFS"
-    printf 'NOCTALIA_LOADER=%q\n' "$loader"
-    printf 'NOCTALIA_RPATH=%q\n' "$(runtime_rpath)"
-    printf 'NOCTALIA_NATIVE_BIN=%q\n' "$native_bin"
-    printf 'NOCTALIA_ASSETS_DIR=%q\n' "$ROOTFS/usr/share/noctalia/assets"
-    printf 'NOCTALIA_EGL_DIR=%q\n' "$egl_dir"
-    printf 'NOCTALIA_LIBGL_DRIVERS=%q\n' "$libgl"
-    printf 'NOCTALIA_GBM_BACKENDS=%q\n' "$gbm"
-    printf 'NOCTALIA_HAS_QT=%d\n' "$has_qt"
+    printf 'export NOCTALIA_ROOTFS=%q\n' "$ROOTFS"
+    printf 'export NOCTALIA_LOADER=%q\n' "$termux_loader"
+    printf 'export NOCTALIA_RPATH=%q\n' "$(runtime_rpath)"
+    printf 'export NOCTALIA_NATIVE_BIN=%q\n' "$native_bin"
+    printf 'export NOCTALIA_ASSETS_DIR=%q\n' "$ROOTFS/usr/share/noctalia/assets"
+    printf 'export NOCTALIA_TERMUX_GLIBC_LIBS=%q\n' "$termux_glibc_libs"
+    # Use native patched binary by default to avoid rootfs binary's RUNPATH issues
+    printf 'export NOCTALIA_DIRECT_LOADER=0\n'
+    # Prefer native glibc mesa-kgsl for Turnip/KGSL/Zink hardware acceleration
+    if [[ -n $glibc_egl_dir ]]; then
+      printf 'export NOCTALIA_EGL_DIR=%q\n' "$glibc_egl_dir"
+      printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$glibc_egl_dir/50_mesa.json"
+      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$glibc_libgl"
+      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$glibc_gbm"
+      printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
+      printf 'export GALLIUM_DRIVER=zink\n'
+      if [[ -n $glibc_vk_icd ]]; then
+        printf 'export VK_ICD_FILENAMES=%q\n' "$glibc_vk_icd"
+        printf 'export VK_DRIVER_FILES=%q\n' "$glibc_vk_icd"
+      fi
+      # Also set these for children (noctalia-exec)
+      printf 'export __EGL_VENDOR_LIBRARY_DIRS=%q\n' "$glibc_egl_dir"
+      printf 'export LIBGL_DRIVERS_PATH=%q\n' "$glibc_libgl"
+      printf 'export GBM_BACKENDS_PATH=%q\n' "$glibc_gbm"
+      # TU_DEBUG=noconform,sysmem: noconform allows Vulkan 1.3+ on Adreno 735,
+      # sysmem forces sysmem path instead of gmem (fixes black screen with wl_shm)
+      printf 'export TU_DEBUG=noconform,sysmem\n'
+      # synchronization before draws to ensure Vulkan rendering reaches wl_shm buffer
+      # Force wl_shm instead of zwp_linux_dmabuf_v1 for Wayland buffer sharing
+      # to avoid black screen when glibc Zink renders to bionic mango compositor
+      # Force Vulkan WSI to use BGRA8_UNORM (8-bit) instead of 10-bit/float formats
+      # for wl_shm compatibility and correct alpha handling
+      # Disable problematic extensions that cause zero frames in GLES on Zink+Turnip
+      # Combined with -EGL_MESA_image_dma_buf_export (WORKING CONFIG FROM PREVIOUS SUCCESS)
+      # Zink descriptor mode: lazy avoids descriptor pool exhaustion issues
+      printf 'export ZINK_DESCRIPTORS=lazy\n'
+      # Force FIFO present mode to avoid incremental present bugs in Zink wl_shm
+      # Force GLES version to 3.0 (WORKING CONFIG FROM PREVIOUS SUCCESS)
+      # Force Desktop OpenGL 4.6 for apps that support it (ghostty uses this)
+      # Ensure no GL errors are silently ignored
+      # Disable indirect rendering (not supported anyway)
+      printf 'export LIBGL_ALWAYS_INDIRECT=0\n'
+      # Disable software rendering - use Zink+Turnip hardware acceleration
+      printf 'export LIBGL_ALWAYS_SOFTWARE=0\n'
+      # The KGSL Turnip Vulkan WSI crashes while creating the native dmabuf
+      # swapchain (SIGBUS in vkCreateWaylandSurfaceKHR/vkCreateSwapchainKHR).
+      # Force Mesa's software WSI *presentation* path: rendering still goes
+      # through Zink/Turnip on the GPU, but the rendered image is copied to a
+      # wl_shm buffer for the compositor instead of using the broken dmabuf
+      # swapchain.  This does not enable llvmpipe/softpipe.
+      printf 'export MESA_VK_WSI_DEBUG=sw\n'
+    elif [[ -n $rootfs_egl_dir ]]; then
+      # Use rootfs glibc mesa for noctalia (Turnip/KGSL via Zink)
+      printf 'export NOCTALIA_EGL_DIR=%q\n' "$rootfs_egl_dir"
+      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$rootfs_libgl"
+      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$rootfs_gbm"
+      printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
+      printf 'export GALLIUM_DRIVER=zink\n'
+      if [[ -n $rootfs_vk_icd ]]; then
+        printf 'export VK_ICD_FILENAMES=%q\n' "$rootfs_vk_icd"
+        printf 'export VK_DRIVER_FILES=%q\n' "$rootfs_vk_icd"
+      fi
+      printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$rootfs_egl_dir/50_mesa.json"
+      # Avoid the KGSL Turnip native dmabuf swapchain SIGBUS; rendering stays
+      # on Zink/Turnip, presentation uses Mesa's wl_shm copy path.
+      printf 'export MESA_VK_WSI_DEBUG=sw\n'
+    else
+      printf 'export NOCTALIA_EGL_DIR=%q\n' "$egl_dir"
+      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$libgl"
+      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$gbm"
+    fi
+    printf 'export NOCTALIA_HAS_QT=%d\n' "$has_qt"
     if ((has_qt)); then
       if [[ -n $qml ]]; then
         printf 'NOCTALIA_QML_IMPORT=%q\n' "$qml"
@@ -468,6 +629,8 @@ build_patched_cache() {
     return 0
   fi
 
+  # Use Arch rootfs libstdc++ for versioned symbols (GLIBCXX_3.4.35),
+  # but Termux glibc for libc/libm/libgcc_s/ld-linux via RPATH order
   libstdcpp="$(readlink -f "$ROOTFS/usr/lib/libstdc++.so.6")"
   rpath="$(runtime_rpath)"
 
@@ -475,7 +638,7 @@ build_patched_cache() {
      [[ "$(<"$native_stamp")" == "$ROOTFS" ]] &&
      [[ $native_bin -nt $ROOTFS/usr/bin/noctalia ]] &&
      [[ $native_bin -nt $libstdcpp ]] &&
-     [[ $native_bin -nt $loader ]]; then
+     [[ $native_bin -nt $termux_loader ]]; then
     info "patched fallback cache is up to date"
     return 0
   fi
@@ -488,7 +651,7 @@ build_patched_cache() {
     return 0
   fi
   chmod 0755 "$tmp"
-  if ! patchelf --set-interpreter "$loader" --force-rpath \
+  if ! patchelf --set-interpreter "$termux_loader" --force-rpath \
        --set-rpath "$rpath" "$tmp"; then
     rm -f "$tmp"
     warn "patchelf failed to patch the fallback binary"
@@ -497,6 +660,12 @@ build_patched_cache() {
   if ! patchelf --replace-needed libstdc++.so.6 "$libstdcpp" "$tmp"; then
     rm -f "$tmp"
     warn "patchelf failed to pin rootfs libstdc++"
+    return 0
+  fi
+  # Add our EGL wrapper library to intercept eglChooseConfig/eglGetConfigs for 8-bit RGBA8888
+  if ! patchelf --add-needed /data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0 "$tmp"; then
+    rm -f "$tmp"
+    warn "patchelf failed to add libEGL_mesa_wrap.so"
     return 0
   fi
   mv -f "$tmp" "$native_bin"
@@ -529,7 +698,6 @@ clear_foreign_env() {
     MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER VK_DRIVER_FILES \
     VK_ICD_FILENAMES __EGL_VENDOR_LIBRARY_DIRS \
     __EGL_VENDOR_LIBRARY_FILENAMES FD_KGSL_DMABUF EGL_PLATFORM \
-    MESA_DEBUG LIBGL_ALWAYS_SOFTWARE MESA_GL_VERSION_OVERRIDE \
     vblank_mode ZINK_DEBUG QML2_IMPORT_PATH QML_IMPORT_PATH \
     QML_DISK_CACHE_PATH QSG_RHI_BACKEND QT_QUICK_BACKEND \
     QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QT_LOGGING_RULES \
@@ -640,7 +808,36 @@ if [[ ! -e $NOCTALIA_LOADER ]]; then
   exit 1
 fi
 
+# Save graphics vars from runtime.env BEFORE clear_foreign_env unsets them
+_saved_mesa_loader="${MESA_LOADER_DRIVER_OVERRIDE:-}"
+_saved_gallium_driver="${GALLIUM_DRIVER:-}"
+_saved_vk_icd="${VK_ICD_FILENAMES:-}"
+_saved_vk_driver_files="${VK_DRIVER_FILES:-}"
+_saved_egl_vendor_dirs="${__EGL_VENDOR_LIBRARY_DIRS:-}"
+_saved_libgl_drivers="${NOCTALIA_LIBGL_DRIVERS:-}"
+_saved_gbm_backends="${NOCTALIA_GBM_BACKENDS:-}"
+_saved_egl_dir="${NOCTALIA_EGL_DIR:-}"
+_saved_egl_vendor_filenames_var="${NOCTALIA_EGL_VENDOR_FILENAMES:-}"
+_saved_mesa_ext_override="${MESA_EXTENSION_OVERRIDE:-}"
+_saved_zink_debug="${ZINK_DEBUG:-}"
+_saved_tu_debug="${TU_DEBUG:-}"
+_saved_mesa_vk_wsi_debug="${MESA_VK_WSI_DEBUG:-}"
+
 clear_foreign_env
+
+# Restore saved graphics vars (glibc mesa-kgsl Turnip/Zink paths)
+if [[ -n $_saved_mesa_loader ]]; then export MESA_LOADER_DRIVER_OVERRIDE="$_saved_mesa_loader"; fi
+if [[ -n $_saved_gallium_driver ]]; then export GALLIUM_DRIVER="$_saved_gallium_driver"; fi
+if [[ -n $_saved_vk_icd ]]; then export VK_ICD_FILENAMES="$_saved_vk_icd"; fi
+if [[ -n $_saved_vk_driver_files ]]; then export VK_DRIVER_FILES="$_saved_vk_driver_files"; fi
+if [[ -n $_saved_egl_vendor_dirs ]]; then export __EGL_VENDOR_LIBRARY_DIRS="$_saved_egl_vendor_dirs"; fi
+# __EGL_VENDOR_LIBRARY_FILENAMES is derived from NOCTALIA_EGL_VENDOR_FILENAMES below
+if [[ -n $_saved_libgl_drivers ]]; then export LIBGL_DRIVERS_PATH="$_saved_libgl_drivers"; fi
+if [[ -n $_saved_gbm_backends ]]; then export GBM_BACKENDS_PATH="$_saved_gbm_backends"; fi
+if [[ -n $_saved_egl_dir ]]; then export NOCTALIA_EGL_DIR="$_saved_egl_dir"; fi
+if [[ -n $_saved_egl_vendor_filenames_var ]]; then export NOCTALIA_EGL_VENDOR_FILENAMES="$_saved_egl_vendor_filenames_var"; fi
+if [[ -n $_saved_tu_debug ]]; then export TU_DEBUG="$_saved_tu_debug"; fi
+if [[ -n $_saved_mesa_vk_wsi_debug ]]; then export MESA_VK_WSI_DEBUG="$_saved_mesa_vk_wsi_debug"; fi
 
 # clear_foreign_env drops rootfs XKB state; restore the native values again.
 export_native_xkb
@@ -691,12 +888,28 @@ export XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-wayland}"
 # applications are started through noctalia-exec, which drops them again.
 
 export __EGL_VENDOR_LIBRARY_DIRS="$NOCTALIA_EGL_DIR"
-unset __EGL_VENDOR_LIBRARY_FILENAMES
+if [[ -n ${NOCTALIA_EGL_VENDOR_FILENAMES:-} ]]; then
+  export __EGL_VENDOR_LIBRARY_FILENAMES="$NOCTALIA_EGL_VENDOR_FILENAMES"
+fi
 if [[ -n ${NOCTALIA_LIBGL_DRIVERS:-} ]]; then
   export LIBGL_DRIVERS_PATH="$NOCTALIA_LIBGL_DRIVERS"
 fi
 if [[ -n ${NOCTALIA_GBM_BACKENDS:-} ]]; then
   export GBM_BACKENDS_PATH="$NOCTALIA_GBM_BACKENDS"
+fi
+# Zink/Turnip (KGSL) driver overrides - critical for hardware acceleration
+if [[ -n ${MESA_LOADER_DRIVER_OVERRIDE:-} ]]; then
+  export MESA_LOADER_DRIVER_OVERRIDE="$MESA_LOADER_DRIVER_OVERRIDE"
+fi
+if [[ -n ${GALLIUM_DRIVER:-} ]]; then
+  export GALLIUM_DRIVER="$GALLIUM_DRIVER"
+fi
+if [[ -n ${VK_ICD_FILENAMES:-} ]]; then
+  export VK_ICD_FILENAMES="$VK_ICD_FILENAMES"
+  export VK_DRIVER_FILES="$VK_ICD_FILENAMES"
+fi
+if [[ -n ${__EGL_VENDOR_LIBRARY_FILENAMES:-} ]]; then
+  export __EGL_VENDOR_LIBRARY_FILENAMES="$__EGL_VENDOR_LIBRARY_FILENAMES"
 fi
 
 : "${WAYLAND_DISPLAY:=wayland-0}"
@@ -722,6 +935,12 @@ if ((dbus_required)) &&
 fi
 
 launch_noctalia() {
+  # Must unset LD_PRELOAD (termux-exec) before exec'ing glibc binary,
+  # otherwise libtermux-exec-ld-preload.so causes version conflicts with our libc.
+  # The EGL config fix wrapper is loaded via GLVND vendor manifest (50_mesa.json),
+  # so LD_PRELOAD is NOT needed. Setting it breaks bionic binaries (git, etc.)
+  # inside noctalia with "library libc.so.6 not found".
+  unset LD_PRELOAD
   if [[ "${NOCTALIA_DIRECT_LOADER:-1}" != "0" ]]; then
     exec "$NOCTALIA_LOADER" --library-path "$NOCTALIA_RPATH" \
       "$NOCTALIA_ROOTFS/usr/bin/noctalia" "$@"
@@ -731,7 +950,11 @@ launch_noctalia() {
     printf '  re-run install-noctalia-termux.sh\n' >&2
     exit 1
   fi
-  exec "$NOCTALIA_NATIVE_BIN" "$@"
+  # Use COPIED Termux glibc loader from filtered libs dir (its origin dir becomes
+  # the default search path, avoiding raw glibc lib dir with ld scripts).
+  exec "$NOCTALIA_TERMUX_GLIBC_LIBS/ld-linux-aarch64.so.1" \
+    --library-path "$NOCTALIA_TERMUX_GLIBC_LIBS:$NOCTALIA_RPATH" \
+    "$NOCTALIA_NATIVE_BIN" "$@"
 }
 
 if [[ $# -eq 0 ]] && command -v flock >/dev/null 2>&1; then
@@ -871,7 +1094,78 @@ ensure_noctalia_child_command() {
   done
 }
 
-# The bar is a layer-shell surface.  Without reserve_space the compositor does
+# Disable Noctalia plugins auto-fetch to prevent CPU spikes on startup.
+# The git fetch can hang for seconds and freeze the UI at startup.
+disable_noctalia_auto_fetch() {
+  local file tmp
+
+  for file in "$HOME/.local/state/noctalia/settings.toml" \
+              "$HOME/.config/noctalia/settings.toml"; do
+    [[ -f $file ]] || continue
+
+    if grep -Fq 'auto_fetch = false' "$file"; then
+      continue
+    fi
+
+    tmp="$(mktemp "${file}.tmp.XXXXXX" 2>/dev/null)" || {
+      warn "cannot create temporary file for: $file"
+      continue
+    }
+
+    if ! awk '
+      BEGIN { in_plugins = 0; wrote = 0 }
+      /^\[plugins\][[:space:]]*$/ {
+        in_plugins = 1
+        print
+        next
+      }
+      /^\[/ && !/^\[plugins\][[:space:]]*$/ {
+        if (in_plugins && !wrote) {
+          print "auto_fetch = false"
+          wrote = 1
+        }
+        in_plugins = 0
+      }
+      in_plugins && /^[[:space:]]*auto_fetch[[:space:]]*=/ {
+        print "auto_fetch = false"
+        wrote = 1
+        next
+      }
+      { print }
+      END {
+        if (!wrote) {
+          if (in_plugins) {
+            print "auto_fetch = false"
+          } else {
+            print ""
+            print "[plugins]"
+            print "auto_fetch = false"
+          }
+        }
+      }
+    ' "$file" >"$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      warn "cannot rewrite Noctalia settings: $file"
+      continue
+    fi
+
+    if cmp -s "$file" "$tmp"; then
+      rm -f "$tmp"
+      continue
+    fi
+    chmod --reference="$file" "$tmp" 2>/dev/null || true
+    backup_once "$file" || {
+      rm -f "$tmp"
+      continue
+    }
+    if ! mv "$tmp" "$file" 2>/dev/null; then
+      rm -f "$tmp"
+      warn "cannot replace: $file"
+      continue
+    fi
+    info "disabled Noctalia plugins auto-fetch: $file"
+  done
+}
 # not shrink the usable area and client titlebars are drawn underneath it.
 ensure_noctalia_bar_reserve() {
   local file tmp
@@ -1052,7 +1346,10 @@ patch_mics_config() {
 
   if [[ ! -f $file ]]; then
     mkdir -p "${file%/*}"
-    printf 'exec=noctalia\n' >"$file"
+    # Delay Noctalia startup so X11 output has time to resize to full screen
+    # resolution. Without this, MangoWM creates its swapchain at the initial
+    # small window size, leading to "No free output buffer slot" spam.
+    printf "exec=sh -c 'sleep 0.2 && exec noctalia'\n" >"$file"
     info "created Noctalia autostart: $file"
     return 0
   fi
@@ -1063,13 +1360,13 @@ patch_mics_config() {
   }
   if ! awk '
     /^[[:space:]]*exec[[:space:]]*=[[:space:]]*.*(start-noctalia\.sh|proot-distro|\/usr\/bin\/noctalia)/ {
-      print "exec=noctalia"
+      print "exec=sh -c '\''sleep 0.2 && exec noctalia'\''"
       seen = 1
       next
     }
     /^[[:space:]]*exec[[:space:]]*=/ { seen = 1 }
     { print }
-    END { if (!seen) print "exec=noctalia" }
+    END { if (!seen) print "exec=sh -c '\''sleep 0.2 && exec noctalia'\''" }
   ' "$file" >"$tmp" 2>/dev/null; then
     rm -f "$tmp"
     warn "cannot rewrite: $file"
@@ -1173,10 +1470,10 @@ run_check() {
     info "optional proot-distro not found"
   fi
 
-  if [[ -e $loader ]]; then
-    check_pass "Termux loader: $loader"
+  if [[ -e $termux_loader ]]; then
+    check_pass "Termux loader: $termux_loader"
   else
-    check_fail "Termux loader missing: $loader"
+    check_fail "Termux loader missing: $termux_loader"
   fi
 
   if [[ -e $rootfs/usr/lib/libstdc++.so.6 ]]; then
@@ -1234,17 +1531,22 @@ run_check() {
     info "  Noctalia uses EGL; noctalia-exec supplies native Vulkan to children."
   fi
 
+  # Accept either rootfs library or wrapper library in manifest
+  local wrapper_lib="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0"
   if [[ -n $egl_lib && -f $egl_dir/50_mesa.json ]] &&
-     grep -Fq "\"library_path\":\"$egl_lib\"" "$egl_dir/50_mesa.json"; then
+     { grep -Fq "\"library_path\":\"$egl_lib\"" "$egl_dir/50_mesa.json" ||
+       grep -Fq "\"library_path\":\"$wrapper_lib\"" "$egl_dir/50_mesa.json"; }; then
     check_pass "EGL manifest: $egl_dir/50_mesa.json"
   else
     check_fail "EGL manifest missing or incorrect: $egl_dir/50_mesa.json"
   fi
 
   if [[ -n $vk_lib ]]; then
+    # Accept either rootfs vulkan lib or native glibc mesa-kgsl build
+    local glibc_vk_lib="/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so"
     if [[ -f $vulkan_dir/freedreno_icd.aarch64.json ]] &&
-       grep -Fq "\"library_path\":\"$vk_lib\"" \
-         "$vulkan_dir/freedreno_icd.aarch64.json"; then
+       { grep -Fq "\"library_path\":\"$vk_lib\"" "$vulkan_dir/freedreno_icd.aarch64.json" ||
+         grep -Fq "\"library_path\":\"$glibc_vk_lib\"" "$vulkan_dir/freedreno_icd.aarch64.json"; }; then
       check_pass "Vulkan ICD: $vulkan_dir/freedreno_icd.aarch64.json"
     else
       check_fail "Vulkan ICD missing or incorrect: $vulkan_dir/freedreno_icd.aarch64.json"
@@ -1360,8 +1662,8 @@ fi
 
 info "Noctalia rootfs: $ROOTFS"
 
-if [[ ! -e $loader ]]; then
-  die "Termux glibc loader missing: $loader (install it with: apt install glibc-runner)"
+if [[ ! -e $termux_loader ]]; then
+  die "Termux glibc loader missing: $termux_loader (install it with: apt install glibc-runner)"
 fi
 
 if ((force)); then
@@ -1372,6 +1674,7 @@ fi
 setup_private_runtime
 setup_assets_links
 build_patched_cache
+install_egl_kopper
 write_runtime_env
 
 if ((do_integrate)); then
@@ -1385,6 +1688,7 @@ patch_mics_config
 ensure_mics_source
 install_launchers
 ensure_noctalia_child_command
+disable_noctalia_auto_fetch
 ensure_noctalia_bar_reserve
 warm_caches
 

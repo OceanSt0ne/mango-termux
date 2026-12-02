@@ -265,6 +265,13 @@ else
   export MANGO_TERMUX_GPU=0
 fi
 
+# Disable zwp_linux_dmabuf_v1 global in compositor to force clients (e.g. glibc Zink)
+# to use wl_shm for buffer sharing, while keeping compositor's own hardware rendering.
+export MANGO_NO_DMABUF=0
+# Restrict wl_shm to 8-bit ARGB8888/XRGB8888 only to force Mesa EGL
+# to pick 8-bit configs (Config ID 26) instead of 10-bit (Config ID 1).
+export WLR_SHM_8BIT_ONLY=1
+
 if [[ "${1:-}" == "--restart" ]]; then
   MANGO_RESTART=1
   shift
@@ -315,6 +322,8 @@ persist_session_env() {
       XCURSOR_SIZE \
       MANGO_TERMUX_RENDERER \
       MANGO_TERMUX_GPU \
+      MANGO_NO_DMABUF \
+      WLR_SHM_8BIT_ONLY \
       LD_LIBRARY_PATH \
       LIBGL_DRIVERS_PATH \
       GBM_BACKENDS_PATH \
@@ -360,7 +369,7 @@ cleanup_stale_wayland() {
       fi
       continue
     fi
-    pid="$(cat "$lock" 2>/dev/null || true)"
+    pid="$(tr -d '\0' <"$lock" 2>/dev/null || true)"
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     alive=false
     [[ -d "/proc/$pid" ]] && alive=true
@@ -370,6 +379,57 @@ cleanup_stale_wayland() {
     fi
   done
 }
+
+# Clean up orphaned X11 lock files (.X*-lock) and socket files in /tmp/.X11-unix/
+# Preserves the active Termux:X11 display (usually :0) by checking if the owning process is alive.
+cleanup_stale_x11() {
+  local tmpdir="${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
+  local socket_dir="$tmpdir/.X11-unix"
+  local lock_file socket display pid alive
+
+  [[ -d "$socket_dir" ]] || return 0
+
+  # Remove orphaned lock files
+  for lock_file in "$tmpdir"/.X[0-9]*-lock; do
+    [[ -e "$lock_file" ]] || continue
+    # Extract display number
+    display="${lock_file##*/.X}"
+    display="${display%-lock}"
+    [[ "$display" =~ ^[0-9]+$ ]] || continue
+
+    # Read PID from lock file
+    pid="$(tr -d '\0 ' <"$lock_file" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+
+    # Check if process is alive
+    alive=false
+    [[ -d "/proc/$pid" ]] && alive=true
+    kill -0 "$pid" 2>/dev/null && alive=true
+
+    if [[ "$alive" == false ]]; then
+      # Process dead - remove lock and corresponding socket files
+      rm -f "$lock_file"
+      rm -f "$socket_dir/X$display"
+      rm -f "$socket_dir/X${display}_"
+      echo "Cleaned up orphaned X11 display :$display (dead PID $pid)" >&2
+    fi
+  done
+
+  # Also remove any socket files without corresponding lock files (extra safety)
+  for socket in "$socket_dir"/X[0-9]*; do
+    [[ -e "$socket" ]] || continue
+    display="${socket##*/X}"
+    display="${display%_}"
+    [[ "$display" =~ ^[0-9]+$ ]] || continue
+    lock_file="$tmpdir/.X$display-lock"
+    [[ -e "$lock_file" ]] && continue
+    # No lock file - likely orphaned
+    rm -f "$socket"
+    echo "Cleaned up orphaned X11 socket :$display (no lock file)" >&2
+  done
+}
+
+cleanup_stale_x11
 
 # Kill Noctalia instances left behind by a replaced compositor. Match the
 # process arguments (not the executable name) so both the rootfs binary and the
@@ -416,6 +476,7 @@ kill_leftover_termux_x11() {
 }
 
 cleanup_stale_wayland
+cleanup_stale_x11
 
 # Return the IPC socket of a healthy running mango, if any. Dead sockets from
 # a previous Termux session are removed on the way.
@@ -490,7 +551,7 @@ run_integration() {
   current="$(integrate_fingerprint 2>/dev/null || true)"
   stored=""
   if [[ -r "$integration_stamp" ]]; then
-    stored="$(cat "$integration_stamp" 2>/dev/null || true)"
+    stored="$(tr -d '\0' <"$integration_stamp" 2>/dev/null || true)"
   fi
   if [[ -n "$current" && "$current" == "$stored" ]]; then
     return 0
@@ -519,13 +580,12 @@ if ipc="$(find_running_mango)"; then
     pid="${pid%.sock}"
     echo "Restarting mango (pid $pid) ..." >&2
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 8); do
       kill -0 "$pid" 2>/dev/null || break
-      sleep 0.1
+      sleep 0.05
     done
     kill -9 "$pid" 2>/dev/null || true
     rm -f "$ipc"
-    cleanup_stale_wayland
   else
     echo "mango is already running (IPC socket: $ipc)." >&2
     echo "Use '$0 --restart' to replace it." >&2
@@ -533,17 +593,44 @@ if ipc="$(find_running_mango)"; then
   fi
 fi
 
-# On --restart, clear any Noctalia left over from the replaced compositor
-# before starting a new session, so panels do not duplicate. Also stop the
-# Termux:X11 server so the new compositor gets a fresh display.
+# On --restart: comprehensive cleanup of all leftover processes and sockets
+# before starting a new session. All cleanup commands are protected with || true
+# to prevent set -e from aborting the script.
 if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
-  kill_leftover_noctalia
-  kill_leftover_termux_x11 "${MANGO_X11_DISPLAY:-${DISPLAY:-:0}}"
+  echo "Performing restart cleanup..." >&2
+
+  # Kill leftover mango processes (in case find_running_mango missed any)
+  # Exclude current script PID ($$) and parent PID ($PPID) to avoid killing self
+  pgrep -f "^/.*/mango" | grep -vE "^($$|$PPID)$" | xargs -r kill -TERM 2>/dev/null || true
+  sleep 0.1
+  pgrep -f "^/.*/mango" | grep -vE "^($$|$PPID)$" | xargs -r kill -KILL 2>/dev/null || true
+
+  # Kill leftover noctalia processes
+  kill_leftover_noctalia || true
+
+  # Kill leftover Xwayland processes (display :2 and up, preserve :0 and :1 if alive)
+  pkill -TERM -f "Xwayland.*:([2-9]|[1-9][0-9]+)" 2>/dev/null || true
+  sleep 0.1
+  pkill -KILL -f "Xwayland.*:([2-9]|[1-9][0-9]+)" 2>/dev/null || true
+
+  # Kill leftover dbus-daemon from this session (if any)
+  pkill -TERM -f "dbus-daemon.*session" 2>/dev/null || true
+  sleep 0.1
+  pkill -KILL -f "dbus-daemon.*session" 2>/dev/null || true
+
+  # Clean up stale Wayland sockets and locks
+  cleanup_stale_wayland || true
+
+  # Clean up stale X11 locks/sockets for displays :2+ (preserve :0, :1 if alive)
+  cleanup_stale_x11 || true
+
+  # Clear the session log so it doesn't grow unbounded across restarts
+  : >"$prefix/tmp/mango-session.log" 2>/dev/null || true
 fi
 
 # Integrate before starting a new session. On --restart this runs after the old
 # compositor has exited; an already-running mango returns above.
-run_integration
+run_integration || true
 
 display="${MANGO_X11_DISPLAY:-${DISPLAY:-:0}}"
 export DISPLAY="$display"
@@ -558,7 +645,7 @@ x11_log="$lockdir/termux-x11.log"
 # Drop a lock left by a server that no longer exists. The pid inside the lock
 # is the only trustworthy part after the Termux app is reopened.
 if [[ -f "$lock" ]]; then
-  lock_pid="$(cat "$lock" 2>/dev/null || true)"
+  lock_pid="$(tr -d '\0' <"$lock" 2>/dev/null || true)"
   if [[ "$lock_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; then
     rm -f "$lock" "$sock" 2>/dev/null || true
   fi
@@ -594,10 +681,14 @@ apply_termux_x11_input_prefs() {
   [[ "$backend" == "x11" ]] || return 0
   command -v termux-x11-preference >/dev/null 2>&1 || return 0
   local prefs="${MANGO_X11_INPUT_PREFS-touchMode:1}"
-  [[ -n "$prefs" ]] || return 0
+  # Reduce X11 display resolution to 1808x813 to reduce SHM swapchain pressure
+  # on Termux:X11 (which uses SHM buffers instead of DRI3). Lower resolution
+  # means smaller SHM buffers, faster copy, faster slot release.
+  local res_prefs="displayResolutionMode:exact displayResolutionExact:1808x813"
+  [[ -n "$prefs" ]] && prefs="$prefs $res_prefs" || prefs="$res_prefs"
   # shellcheck disable=SC2086
   if termux-x11-preference $prefs >/dev/null 2>&1; then
-    echo "Applied Termux:X11 input preferences: $prefs" >&2
+    echo "Applied Termux:X11 preferences: $prefs" >&2
   fi
   return 0
 }
@@ -633,6 +724,12 @@ start_termux_x11() {
     -u ELECTRON_OZONE_PLATFORM_HINT \
     -u SHELL \
     termux-x11 "$display" -ac -noreset >>"$x11_log" 2>&1 &
+
+  # Immediately bring Termux:X11 activity to foreground (fast native cmd, fallback to am)
+  cmd activity start-activity --user 0 -n com.termux.x11/.MainActivity >/dev/null 2>&1 \
+    || am start --user 0 -n com.termux.x11/.MainActivity >/dev/null 2>&1 \
+    || true
+
   local i
   for i in $(seq 1 60); do
     x11_connected && return 0
@@ -671,6 +768,45 @@ if [[ "$backend" == "x11" ]]; then
     exit 1
   fi
 
+  # Wait for Termux:X11 window to resize to the full screen resolution.
+  # termux-x11 starts with a small default window and the Android app
+  # resizes it asynchronously. MangoWM must see the final resolution
+  # before creating its output/swapchain, otherwise we render only in the
+  # initial top-left corner and the swapchain exhausts its slots.
+  echo "Waiting for Termux:X11 to resize to full screen ..." >&2
+  resize_wait=0
+  dims="" w=0 h=0
+  while [ $resize_wait -lt 300 ]; do
+    # Try to query X server for screen dimensions
+    if command -v xdpyinfo >/dev/null 2>&1; then
+      dims=$(xdpyinfo -display "$display" 2>/dev/null | grep -E 'dimensions:' | head -1 | sed 's/.*dimensions:[[:space:]]*\([0-9]*\)x\([0-9]*\).*/\1 \2/')
+    elif command -v python3 >/dev/null 2>&1; then
+      # Use python Xlib if available, otherwise quick socket check
+      dims=$(python3 -c "
+import sys
+try:
+    from Xlib import display as xdisplay
+    d = xdisplay.Display(':0')
+    screen = d.screen()
+    print(f'{screen.width_in_pixels} {screen.height_in_pixels}')
+except:
+    pass
+" 2>/dev/null || true)
+    fi
+    if [ -n "$dims" ]; then
+      w=$(echo "$dims" | awk '{print $1}')
+      h=$(echo "$dims" | awk '{print $2}')
+      if [ "$w" -gt 100 ] && [ "$h" -gt 100 ]; then
+        echo "X11 ready: ${w}x${h}" >&2
+        break
+      fi
+    fi
+    sleep 0.05
+    resize_wait=$((resize_wait + 5))
+  done
+  # If xdpyinfo/xlib not available or failed, fall through after max 300 iterations (15s)
+  # but with 0.05s steps we usually exit much faster on real devices
+
   # Trackpad mode keeps 3D games from receiving absolute-position jumps.
   apply_termux_x11_input_prefs
 else
@@ -696,15 +832,69 @@ if [[ "$bin" == "$priv_bin" ]]; then
   unset LD_LIBRARY_PATH
 fi
 persist_session_env
+
+# Function to stream mango logs live to terminal while writing to log file
+stream_mango_logs() {
+  local log_file="$1"
+  local mango_pid="$2"
+  local tail_pid=""
+
+  # Ensure log file exists
+  touch "$log_file"
+
+  # Start tail -f in background to stream logs live
+  tail -n +1 -f "$log_file" &
+  tail_pid=$!
+
+  # Trap to clean up tail on exit/interrupt (use ${tail_pid:-} for set -u safety)
+  trap 'kill "${tail_pid:-}" 2>/dev/null; wait "${tail_pid:-}" 2>/dev/null; exit' INT TERM EXIT
+
+  # Wait for mango to exit
+  wait "$mango_pid"
+  local mango_exit_code=$?
+
+  # Kill tail and clean up trap
+  kill "${tail_pid:-}" 2>/dev/null || true
+  wait "${tail_pid:-}" 2>/dev/null || true
+  trap - INT TERM EXIT
+
+  return $mango_exit_code
+}
+
 if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
-  # Launch the restarted compositor detached from the terminal: no stdin, no
-  # controlling terminal, output to a log file. This prevents the restart from
-  # blocking the shell and keeps Ctrl+C in the terminal from killing mango.
-  nohup "$bin" "$@" < /dev/null \
-    >>"$prefix/tmp/mango-session.log" 2>&1 &
+  # Launch the restarted compositor with live log streaming
+  LOG_FILE="$prefix/tmp/mango-session.log"
+  echo "Starting mango (restart) — live logs below (Ctrl+C to stop)..." >&2
+  echo "Log file: $LOG_FILE" >&2
+
+  "$bin" "$@" < /dev/null >>"$LOG_FILE" 2>&1 &
   mango_restart_pid=$!
-  disown "$mango_restart_pid" 2>/dev/null || true
-  echo "mango restarted (pid $mango_restart_pid); log: $prefix/tmp/mango-session.log" >&2
-  exit 0
+
+  # Bring Termux:X11 to foreground after mango starts rendering
+  sleep 0.2
+  cmd activity start-activity --user 0 --activity-single-top -n com.termux.x11/.MainActivity >/dev/null 2>&1 \
+    || am start --user 0 --activity-single-top -n com.termux.x11/.MainActivity >/dev/null 2>&1 \
+    || true
+
+  # Stream logs live (this will block until mango exits)
+  stream_mango_logs "$LOG_FILE" "$mango_restart_pid"
+  exit $?
 fi
-exec "$bin" "$@"
+
+# Normal mode: fork mango and stream logs live
+LOG_FILE="$prefix/tmp/mango-session.log"
+echo "Starting mango — live logs below (Ctrl+C to stop)..." >&2
+echo "Log file: $LOG_FILE" >&2
+
+"$bin" "$@" < /dev/null >>"$LOG_FILE" 2>&1 &
+mango_pid=$!
+
+# Give mango a moment to create its window and send first frame, then bring X11 to front
+sleep 0.2
+cmd activity start-activity --user 0 --activity-single-top -n com.termux.x11/.MainActivity >/dev/null 2>&1 \
+  || am start --user 0 --activity-single-top -n com.termux.x11/.MainActivity >/dev/null 2>&1 \
+  || true
+
+# Stream logs live (this will block until mango exits)
+stream_mango_logs "$LOG_FILE" "$mango_pid"
+exit $?

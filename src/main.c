@@ -42,6 +42,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -865,7 +866,14 @@ void setup(void) {
 	const struct wlr_drm_format_set *dmabuf_formats =
 		wlr_renderer_get_texture_formats(server.renderer,
 			WLR_BUFFER_CAP_DMABUF);
-	if (dmabuf_formats != NULL && dmabuf_formats->len > 0) {
+	/* Allow disabling zwp_linux_dmabuf_v1 global via MANGO_NO_DMABUF=1
+	 * to force clients (e.g. glibc Zink) to use wl_shm instead of dmabuf,
+	 * while keeping compositor's own hardware rendering (bionic mesa-kgsl). */
+	const char *no_dmabuf = getenv("MANGO_NO_DMABUF");
+	bool dmabuf_disabled = no_dmabuf != NULL && no_dmabuf[0] != '\0' &&
+		strcmp(no_dmabuf, "0") != 0 && strcmp(no_dmabuf, "false") != 0 &&
+		strcmp(no_dmabuf, "no") != 0 && strcmp(no_dmabuf, "off") != 0;
+	if (dmabuf_formats != NULL && dmabuf_formats->len > 0 && !dmabuf_disabled) {
 		wlr_drm_create(server.display, server.renderer);
 		wlr_scene_set_linux_dmabuf_v1(server.scene,
 									  wlr_linux_dmabuf_v1_create_with_renderer(
