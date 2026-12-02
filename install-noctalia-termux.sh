@@ -198,6 +198,74 @@ find_system_termux_loader() {
   return 1
 }
 
+pkg_installed() {
+  command -v dpkg >/dev/null 2>&1 && dpkg -s "$1" >/dev/null 2>&1
+}
+
+apt_install() {
+  command -v apt >/dev/null 2>&1 || return 1
+  apt install -y "$@"
+}
+
+# Install the Termux-side packages needed by the native Noctalia runtime. This
+# is intentionally best-effort: after it runs, the existing checks still report
+# exactly what is missing if the network or a repository is unavailable.
+ensure_termux_packages() {
+  if [[ ${NOCTALIA_SKIP_DEPS:-0} == 1 ]]; then
+    info "skipping Termux package installation (NOCTALIA_SKIP_DEPS=1)"
+    return 0
+  fi
+  if ! command -v apt >/dev/null 2>&1; then
+    warn "apt not found; cannot install Termux packages automatically"
+    return 0
+  fi
+
+  local need_repo=0
+  pkg_installed x11-repo || need_repo=1
+  pkg_installed tur-repo || need_repo=1
+  if ((need_repo)); then
+    info "installing Termux repositories: x11-repo tur-repo"
+    apt_install x11-repo tur-repo || warn "could not install x11-repo/tur-repo"
+    apt update || warn "apt update failed"
+  fi
+
+  local -a pkgs=()
+  [[ -e "$PREFIX/lib/dri/zink_dri.so" ]] || pkgs+=(mesa)
+  [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]] || pkgs+=(mesa-vulkan-icd-freedreno)
+  command -v patchelf >/dev/null 2>&1 || pkgs+=(patchelf)
+  command -v proot-distro >/dev/null 2>&1 || pkgs+=(proot-distro)
+  command -v dpkg >/dev/null 2>&1 || pkgs+=(dpkg)
+  if ((${#pkgs[@]})); then
+    apt update || warn "apt update failed"
+    local pkg
+    for pkg in "${pkgs[@]}"; do
+      info "installing Termux package: $pkg"
+      apt_install "$pkg" || warn "could not install $pkg"
+    done
+  fi
+
+  if [[ ! -e "$PREFIX/glibc/lib/ld-linux-aarch64.so.1" ]]; then
+    if ! pkg_installed glibc-repo; then
+      info "installing glibc-repo"
+      apt_install glibc-repo || warn "could not install glibc-repo"
+      apt update || warn "apt update failed"
+    fi
+    info "installing glibc-runner"
+    apt_install glibc-runner || warn "could not install glibc-runner"
+  fi
+
+  if [[ ! -f "$PREFIX/lib/libvulkan_freedreno.so" &&
+        ! -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" &&
+        ! -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" ]]; then
+    info "Freedreno Vulkan ICD not found; trying mesa-vulkan-icd-swrast"
+    apt_install mesa-vulkan-icd-swrast || warn "could not install mesa-vulkan-icd-swrast"
+  fi
+
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    apt_install curl || warn "could not install curl"
+  fi
+}
+
 declare -gA lib_paths_cache=()
 declare -ga rootfs_lib_files=()
 declare -ga FOUND_LIB_PATHS=()
@@ -501,6 +569,24 @@ runtime_rpath() {
   printf '%s\n' "$rpath"
 }
 
+# Pick a usable Vulkan ICD. Prefer the native glibc Turnip, then the rootfs
+# Turnip, then the Termux Freedreno/SwiftShader manifests. The lavapipe (lvp)
+# entry is a last-resort software fallback so Noctalia can still start when
+# Turnip is unavailable.
+find_vulkan_icd() {
+  local f
+  for f in \
+    "$PREFIX/glibc/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
+    "$ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json" \
+    "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
+    "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" \
+    "$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json" \
+    "$PREFIX/share/vulkan/icd.d/lvp_icd.json"; do
+    [[ -f $f ]] && { printf '%s\n' "$f"; return 0; }
+  done
+  return 1
+}
+
 install_egl_kopper() {
   local helper="$self_dir/termux-compat/install-egl-kopper.sh"
   local prebuilt="$self_dir/termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt"
@@ -532,20 +618,47 @@ install_egl_kopper() {
   info "patched libEGL verified: $target"
 }
 
+# Install the patched libEGL into the private runtime as well. The private EGL
+# manifest is what runtime.env exposes to Noctalia, so the glibc process never
+# falls back to an unpatched libEGL from the rootfs or the stock Termux tree.
+install_private_egl() {
+  local prebuilt="$self_dir/termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt"
+  local dst="$libs_dir/libEGL_mesa.so.0.0.0"
+  local link="$libs_dir/libEGL_mesa.so.0"
+  local manifest="$egl_dir/50_mesa.json"
+
+  [[ -f $prebuilt ]] || die "patched libEGL prebuilt missing: $prebuilt (re-clone the repository)"
+  mkdir -p "$libs_dir" "$egl_dir"
+  install -m 0755 "$prebuilt" "$dst"
+  ln -sfn "${dst##*/}" "$link"
+  printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
+    "$link" >"$manifest"
+  if ! grep -aq mango-egl-kopper "$dst" 2>/dev/null; then
+    die "private libEGL verification failed: $dst (expected marker mango-egl-kopper)"
+  fi
+  info "private patched libEGL: $link"
+}
+
 # Fail early with an actionable message when the Termux/rootfs graphics stack
 # is incomplete. This prevents a silent fallback to swrast/llvmpipe.
 require_graphics_stack() {
   local -a missing=()
   [[ -e "$PREFIX/lib/dri/zink_dri.so" ]] || \
     missing+=("mesa ($PREFIX/lib/dri/zink_dri.so missing)")
-  [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]] || \
-    missing+=("mesa-vulkan-icd-freedreno ($PREFIX/lib/libvulkan_freedreno.so missing)")
+  local have_vk=0
+  [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]] && have_vk=1
+  [[ -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]] && have_vk=1
+  [[ -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" ]] && have_vk=1
+  [[ -f "$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json" ]] && have_vk=1
+  [[ -f "$PREFIX/share/vulkan/icd.d/lvp_icd.json" ]] && have_vk=1
+  ((have_vk)) || \
+    missing+=("Vulkan ICD (mesa-vulkan-icd-freedreno or mesa-vulkan-icd-swrast missing)")
   if [[ ! -e "$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" &&
         ! -e "$ROOTFS/usr/lib/libEGL_mesa.so.0" ]]; then
     missing+=("rootfs Mesa EGL ($ROOTFS/usr/lib/libEGL_mesa.so.0 missing)")
   fi
   if ((${#missing[@]})); then
-    die "graphics stack is incomplete: ${missing[*]}; Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno; rootfs: proot-distro login archlinuxarm -- pacman -S mesa (then rerun this installer)"
+    die "graphics stack is incomplete: ${missing[*]}; Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast; rootfs: proot-distro login archlinuxarm -- pacman -S mesa (then rerun this installer)"
   fi
   if [[ -e /dev/kgsl-3d0 && ! -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]]; then
     warn "KGSL Mesa stack not found: $PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so"
@@ -622,6 +735,15 @@ write_runtime_env() {
     glibc_vk_icd="$glibc_mesa_kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json"
   fi
 
+  local selected_vk=""
+  if [[ -n $glibc_vk_icd ]]; then
+    selected_vk="$glibc_vk_icd"
+  elif [[ -n $rootfs_vk_icd ]]; then
+    selected_vk="$rootfs_vk_icd"
+  else
+    selected_vk="$(find_vulkan_icd || true)"
+  fi
+
   tmp="$(mktemp "$TMPDIR/.runtime.env.XXXXXX")"
   {
     printf 'export NOCTALIA_ROOTFS=%q\n' "$ROOTFS"
@@ -630,6 +752,8 @@ write_runtime_env() {
     printf 'export NOCTALIA_NATIVE_BIN=%q\n' "$native_bin"
     printf 'export NOCTALIA_ASSETS_DIR=%q\n' "$ROOTFS/usr/share/noctalia/assets"
     printf 'export NOCTALIA_TERMUX_GLIBC_LIBS=%q\n' "$termux_glibc_libs"
+    printf 'export NOCTALIA_EGL_LIB=%q\n' "$libs_dir/libEGL_mesa.so.0"
+    printf 'export NOCTALIA_EGL_MANIFEST=%q\n' "$egl_dir/50_mesa.json"
     # Use native patched binary by default to avoid rootfs binary's RUNPATH issues
     printf 'export NOCTALIA_DIRECT_LOADER=0\n'
     # Prefer native glibc mesa-kgsl for Turnip/KGSL/Zink hardware acceleration
@@ -694,6 +818,26 @@ write_runtime_env() {
       printf 'export NOCTALIA_EGL_DIR=%q\n' "$egl_dir"
       printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$libgl"
       printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$gbm"
+    fi
+    # Prefer the private manifest with the patched libEGL in rootfs-libs.
+    # Later assignments win when runtime.env is sourced.
+    if [[ -f "$egl_dir/50_mesa.json" ]]; then
+      printf 'export NOCTALIA_EGL_DIR=%q\n' "$egl_dir"
+      printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$egl_dir/50_mesa.json"
+    fi
+    if [[ -n $selected_vk ]]; then
+      printf 'export VK_ICD_FILENAMES=%q\n' "$selected_vk"
+      printf 'export VK_DRIVER_FILES=%q\n' "$selected_vk"
+      case "$selected_vk" in
+        *lvp*)
+          # No Turnip ICD: keep Noctalia starting with a software Vulkan/GL
+          # fallback instead of failing with eglInitialize.
+          printf 'export LIBGL_ALWAYS_SOFTWARE=1\n'
+          printf 'export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe\n'
+          printf 'export GALLIUM_DRIVER=llvmpipe\n'
+          printf 'export NOCTALIA_SOFTWARE_FALLBACK=1\n'
+          ;;
+      esac
     fi
     printf 'export NOCTALIA_HAS_QT=%d\n' "$has_qt"
     if ((has_qt)); then
@@ -1019,9 +1163,10 @@ fi
 : "${MESA_VK_WSI_DEBUG:=sw}"
 : "${TU_DEBUG:=noconform,sysmem}"
 : "${ZINK_DESCRIPTORS:=lazy}"
+: "${LIBGL_ALWAYS_SOFTWARE:=0}"
+: "${LIBGL_ALWAYS_INDIRECT:=0}"
 export MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MESA_VK_WSI_DEBUG TU_DEBUG ZINK_DESCRIPTORS
-export LIBGL_ALWAYS_SOFTWARE=0
-export LIBGL_ALWAYS_INDIRECT=0
+export LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT
 
 if [[ -n ${NOCTALIA_EGL_DIR:-} && ! -d $NOCTALIA_EGL_DIR ]]; then
   printf 'error: NOCTALIA_EGL_DIR does not exist: %s\n' "$NOCTALIA_EGL_DIR" >&2
@@ -1043,15 +1188,48 @@ if [[ -n ${NOCTALIA_GBM_BACKENDS:-} && ! -d $NOCTALIA_GBM_BACKENDS ]]; then
   printf '  re-run install-noctalia-termux.sh\n' >&2
   exit 1
 fi
-if [[ -n ${VK_ICD_FILENAMES:-} && ! -f $VK_ICD_FILENAMES ]]; then
-  printf 'error: Vulkan ICD not found: %s\n' "$VK_ICD_FILENAMES" >&2
-  printf '  re-run install-noctalia-termux.sh\n' >&2
-  exit 1
-fi
 if [[ ! -d ${NOCTALIA_ASSETS_DIR:-} ]]; then
   printf 'error: Noctalia assets not found: %s\n' "${NOCTALIA_ASSETS_DIR:-<unset>}" >&2
   printf '  re-run install-noctalia-termux.sh\n' >&2
   exit 1
+fi
+
+# Vulkan ICD fallback: prefer Turnip; use lavapipe only when no freedreno ICD
+# exists so Noctalia can still initialize EGL instead of failing hard.
+if [[ -z ${VK_ICD_FILENAMES:-} || ! -f ${VK_ICD_FILENAMES:-} ]]; then
+  _vk_icd=""
+  for _candidate in \
+    "$PREFIX/glibc/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
+    "$NOCTALIA_ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json" \
+    "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
+    "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" \
+    "$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json" \
+    "$PREFIX/share/vulkan/icd.d/lvp_icd.json"; do
+    if [[ -f $_candidate ]]; then
+      _vk_icd="$_candidate"
+      break
+    fi
+  done
+  if [[ -n $_vk_icd ]]; then
+    export VK_ICD_FILENAMES="$_vk_icd"
+    export VK_DRIVER_FILES="$_vk_icd"
+    case "$_vk_icd" in
+      *lvp*)
+        export LIBGL_ALWAYS_SOFTWARE=1
+        export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+        export GALLIUM_DRIVER=llvmpipe
+        printf 'warning: no Turnip ICD found; using software fallback: %s\n' "$_vk_icd" >&2
+        ;;
+    esac
+  else
+    printf 'warning: no Vulkan ICD found; install mesa-vulkan-icd-freedreno\n' >&2
+  fi
+fi
+unset _vk_icd _candidate 2>/dev/null || true
+
+if [[ -n ${NOCTALIA_EGL_LIB:-} && ! -e $NOCTALIA_EGL_LIB ]]; then
+  printf 'warning: private patched libEGL missing: %s\n' "$NOCTALIA_EGL_LIB" >&2
+  printf '  run: install-noctalia-termux.sh --force --no-integrate\n' >&2
 fi
 
 : "${DISPLAY:=:0}"
@@ -1144,6 +1322,34 @@ print_launch_env() {
     "${MESA_LOADER_DRIVER_OVERRIDE:-?}" "${MESA_VK_WSI_DEBUG:-?}" "${NOCTALIA_LOADER:-?}" >&2
   printf 'noctalia: rootfs=%s native=%s\n' \
     "${NOCTALIA_ROOTFS:-?}" "${NOCTALIA_NATIVE_BIN:-?}" >&2
+  printf 'noctalia: egl=%s manifest=%s\n' \
+    "${NOCTALIA_EGL_LIB:-?}" "${NOCTALIA_EGL_MANIFEST:-?}" >&2
+  printf 'noctalia: VK_ICD=%s LIBGL_ALWAYS_SOFTWARE=%s\n' \
+    "${VK_ICD_FILENAMES:-?}" "${LIBGL_ALWAYS_SOFTWARE:-?}" >&2
+}
+
+show_egl_diagnostics() {
+  local private_egl="${NOCTALIA_EGL_LIB:-${NOCTALIA_TERMUX_GLIBC_LIBS:-}/libEGL_mesa.so.0}"
+  local manifest="${NOCTALIA_EGL_VENDOR_FILENAMES:-${NOCTALIA_EGL_MANIFEST:-}}"
+  printf 'noctalia: EGL diagnostics\n' >&2
+  printf '  NOCTALIA_EGL_DIR=%s\n' "${NOCTALIA_EGL_DIR:-}" >&2
+  printf '  NOCTALIA_EGL_VENDOR_FILENAMES=%s\n' "${NOCTALIA_EGL_VENDOR_FILENAMES:-}" >&2
+  printf '  private libEGL: %s\n' "$private_egl" >&2
+  if [[ -e $private_egl ]]; then
+    printf '    marker: %s\n' "$(grep -aq mango-egl-kopper "$private_egl" && echo yes || echo no)" >&2
+  else
+    printf '    missing\n' >&2
+  fi
+  if [[ -f $manifest ]]; then
+    printf '  EGL manifest: %s\n' "$manifest" >&2
+    printf '    %s\n' "$(cat "$manifest" 2>/dev/null)" >&2
+  fi
+  printf '  VK_ICD_FILENAMES=%s\n' "${VK_ICD_FILENAMES:-}" >&2
+  printf '  VK_DRIVER_FILES=%s\n' "${VK_DRIVER_FILES:-}" >&2
+  printf '  MESA_LOADER_DRIVER_OVERRIDE=%s GALLIUM_DRIVER=%s LIBGL_ALWAYS_SOFTWARE=%s\n' \
+    "${MESA_LOADER_DRIVER_OVERRIDE:-}" "${GALLIUM_DRIVER:-}" "${LIBGL_ALWAYS_SOFTWARE:-}" >&2
+  printf '  repair: install-noctalia-termux.sh --force --no-integrate\n' >&2
+  printf '  or: termux-compat/install-egl-kopper.sh "%s" --force\n' "${NOCTALIA_ROOTFS:-}" >&2
 }
 
 if [[ ${1:-} == "--diagnose" ]]; then
@@ -1168,6 +1374,9 @@ run_noctalia() {
   if ((rc != 0)); then
     printf 'error: noctalia exited with status %d after %ds\n' "$rc" "$elapsed" >&2
     show_recent_log
+    # Always print the EGL/Vulkan paths on failure; the app may log the
+    # eglInitialize error only to stderr or its own log file.
+    show_egl_diagnostics
     printf '  check: WAYLAND_DISPLAY=%s socket=%s, runtime.env, and the glibc loader\n' \
       "${WAYLAND_DISPLAY:-}" "$(wayland_socket)" >&2
     exit "$rc"
@@ -1803,10 +2012,12 @@ run_check() {
   else
     check_fail "Termux Mesa Zink missing: $PREFIX/lib/dri/zink_dri.so (apt install x11-repo tur-repo && apt update && apt install mesa)"
   fi
-  if [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]]; then
-    check_pass "Freedreno Vulkan ICD: $PREFIX/lib/libvulkan_freedreno.so"
+  local vk_icd=""
+  vk_icd="$(find_vulkan_icd || true)"
+  if [[ -n $vk_icd ]]; then
+    check_pass "Vulkan ICD: $vk_icd"
   else
-    check_fail "Freedreno Vulkan ICD missing: $PREFIX/lib/libvulkan_freedreno.so (apt install x11-repo tur-repo && apt update && apt install mesa-vulkan-icd-freedreno)"
+    check_fail "Vulkan ICD missing (apt install mesa-vulkan-icd-freedreno or mesa-vulkan-icd-swrast)"
   fi
   if [[ -e "$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" ||
         -e "$ROOTFS/usr/lib/libEGL_mesa.so.0" ]]; then
@@ -1824,6 +2035,17 @@ run_check() {
     check_pass "patched libEGL marker present"
   else
     info "patched libEGL will be installed by the installer"
+  fi
+  if [[ -e "$libs_dir/libEGL_mesa.so.0" ]] &&
+     grep -aq mango-egl-kopper "$libs_dir/libEGL_mesa.so.0" 2>/dev/null; then
+    check_pass "private patched libEGL: $libs_dir/libEGL_mesa.so.0"
+  else
+    check_fail "private patched libEGL missing: $libs_dir/libEGL_mesa.so.0"
+  fi
+  if [[ -f "$egl_dir/50_mesa.json" ]]; then
+    check_pass "private EGL manifest: $egl_dir/50_mesa.json"
+  else
+    check_fail "private EGL manifest missing: $egl_dir/50_mesa.json"
   fi
   if [[ -e /dev/kgsl-3d0 ]]; then
     if [[ -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]]; then
@@ -1893,10 +2115,12 @@ run_check() {
     info "  Noctalia uses EGL; noctalia-exec supplies native Vulkan to children."
   fi
 
-  # Accept either rootfs library or wrapper library in manifest
+  # Accept the private patched library or either rootfs library in the manifest.
   local wrapper_lib="$ROOTFS/usr/lib/libEGL_mesa.so.0"
-  if [[ -n $egl_lib && -f $egl_dir/50_mesa.json ]] &&
-     { grep -Fq "\"library_path\":\"$egl_lib\"" "$egl_dir/50_mesa.json" ||
+  local private_egl_lib="$libs_dir/libEGL_mesa.so.0"
+  if [[ -f $egl_dir/50_mesa.json ]] &&
+     { grep -Fq "\"library_path\":\"$private_egl_lib\"" "$egl_dir/50_mesa.json" ||
+       { [[ -n $egl_lib ]] && grep -Fq "\"library_path\":\"$egl_lib\"" "$egl_dir/50_mesa.json"; } ||
        grep -Fq "\"library_path\":\"$wrapper_lib\"" "$egl_dir/50_mesa.json"; }; then
     check_pass "EGL manifest: $egl_dir/50_mesa.json"
   else
@@ -2013,6 +2237,10 @@ run_check() {
   return "$check_failed"
 }
 
+if ((!check_only)); then
+  ensure_termux_packages
+fi
+
 if ! resolve_runtime_rootfs; then
   if ((check_only)); then
     exit 1
@@ -2058,6 +2286,7 @@ fi
 setup_assets_links
 build_patched_cache
 install_egl_kopper
+install_private_egl
 write_runtime_env
 
 migrate_noctalia_dirs
