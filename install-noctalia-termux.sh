@@ -569,19 +569,14 @@ runtime_rpath() {
   printf '%s\n' "$rpath"
 }
 
-# Pick a usable Vulkan ICD. Prefer the native glibc Turnip, then the rootfs
-# Turnip, then the Termux Freedreno/SwiftShader manifests. The lavapipe (lvp)
-# entry is a last-resort software fallback so Noctalia can still start when
-# Turnip is unavailable.
+# Pick a private glibc Vulkan ICD. Never return a manifest from
+# $PREFIX/share/vulkan/icd.d: those point at Bionic Termux libraries and cannot
+# be loaded by the glibc Mesa/Zink stack.
 find_vulkan_icd() {
   local f
   for f in \
-    "$PREFIX/glibc/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
-    "$ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json" \
-    "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
-    "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" \
-    "$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json" \
-    "$PREFIX/share/vulkan/icd.d/lvp_icd.json"; do
+    "$vulkan_dir/freedreno_icd.aarch64.json" \
+    "$vulkan_dir/lvp_icd.aarch64.json"; do
     [[ -f $f ]] && { printf '%s\n' "$f"; return 0; }
   done
   return 1
@@ -639,26 +634,131 @@ install_private_egl() {
   info "private patched libEGL: $link"
 }
 
+# Check the direct NEEDED entries of a private glibc driver and link any
+# dependency that is already present in the rootfs/glibc Mesa tree into
+# rootfs-libs. Bionic paths are rejected explicitly.
+verify_glibc_elf() {
+  local file="$1" needed dir found
+  command -v readelf >/dev/null 2>&1 || return 0
+  while IFS= read -r needed; do
+    [[ -n $needed ]] || continue
+    [[ -e "$libs_dir/$needed" || -e "$termux_glibc_libs/$needed" ]] && continue
+    found=""
+    for dir in "$PREFIX/glibc/opt/mesa-kgsl/lib" "$ROOTFS/usr/lib" "$ROOTFS/lib" \
+               "$ROOTFS/usr/lib/aarch64-linux-gnu"; do
+      if [[ -e "$dir/$needed" ]]; then
+        ln -sfn "$dir/$needed" "$libs_dir/$needed"
+        found=1
+        break
+      fi
+    done
+    if [[ -z $found ]]; then
+      warn "missing glibc dependency for $(basename "$file"): $needed"
+    fi
+  done < <(readelf -d "$file" 2>/dev/null | sed -n 's/.*NEEDED.*\[\(.*\)\].*/\1/p')
+  if readelf -d "$file" 2>/dev/null | grep -q '/data/data/com.termux/files/usr/lib'; then
+    warn "Bionic RUNPATH entry in $(basename "$file")"
+  fi
+}
+
+# Copy glibc Vulkan drivers into rootfs-libs and create private glibc ICD
+# manifests. runtime.env points only at these manifests; the Bionic manifests
+# in $PREFIX/share/vulkan/icd.d must never reach the glibc Mesa stack.
+install_private_vulkan() {
+  local candidate f freedreno_src="" lvp_src=""
+
+  for candidate in \
+    "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" \
+    "$ROOTFS/usr/lib/libvulkan_freedreno.so"; do
+    [[ -f $candidate ]] && { freedreno_src="$candidate"; break; }
+  done
+  for candidate in \
+    "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_lvp.so" \
+    "$ROOTFS/usr/lib/libvulkan_lvp.so"; do
+    [[ -f $candidate ]] && { lvp_src="$candidate"; break; }
+  done
+  # Best-effort lvp fallback for non-Adreno devices. This is a small package
+  # and can be skipped with NOCTALIA_SKIP_ROOTFS_PACKAGES=1.
+  if [[ -z $lvp_src && ${NOCTALIA_SKIP_ROOTFS_PACKAGES:-0} != 1 ]] &&
+     command -v proot-distro >/dev/null 2>&1 &&
+     [[ $ROOTFS == *"/containers/archlinuxarm/rootfs" ||
+        $ROOTFS == *"/installed-rootfs/archlinuxarm" ]]; then
+    info "installing vulkan-swrast in the rootfs for the lvp fallback"
+    proot-distro login archlinuxarm -- pacman -S --needed --noconfirm vulkan-swrast ||
+      warn "could not install vulkan-swrast in the rootfs"
+    if [[ -f "$ROOTFS/usr/lib/libvulkan_lvp.so" ]]; then
+      lvp_src="$ROOTFS/usr/lib/libvulkan_lvp.so"
+    fi
+  fi
+
+  mkdir -p "$vulkan_dir" "$libs_dir/dri" "$libs_dir/gbm"
+
+  if [[ -n $freedreno_src ]]; then
+    # Remove the rootfs symlink created by setup_private_runtime first; cp -f
+    # would otherwise follow it and overwrite the rootfs package file.
+    rm -f "$libs_dir/libvulkan_freedreno.so"
+    cp -f "$freedreno_src" "$libs_dir/libvulkan_freedreno.so"
+    verify_glibc_elf "$libs_dir/libvulkan_freedreno.so"
+    printf '{"file_format_version":"1.0.1","ICD":{"library_path":"%s","api_version":"1.4.363"}}\n' \
+      "$libs_dir/libvulkan_freedreno.so" >"$vulkan_dir/freedreno_icd.aarch64.json"
+    info "private glibc Turnip ICD: $libs_dir/libvulkan_freedreno.so"
+  else
+    warn "no glibc libvulkan_freedreno.so found; hardware Vulkan unavailable"
+  fi
+
+  if [[ -n $lvp_src ]]; then
+    rm -f "$libs_dir/libvulkan_lvp.so"
+    cp -f "$lvp_src" "$libs_dir/libvulkan_lvp.so"
+    verify_glibc_elf "$libs_dir/libvulkan_lvp.so"
+    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
+      "$libs_dir/libvulkan_lvp.so" >"$vulkan_dir/lvp_icd.aarch64.json"
+    info "private glibc lavapipe ICD: $libs_dir/libvulkan_lvp.so"
+  else
+    warn "no glibc libvulkan_lvp.so found; lvp fallback unavailable"
+    warn "  for non-Adreno devices: proot-distro login archlinuxarm -- pacman -S --needed --noconfirm vulkan-swrast"
+  fi
+
+  # Private glibc DRI drivers. The Bionic $PREFIX/lib/dri must never be used.
+  for candidate in "$ROOTFS/usr/lib/dri" "$PREFIX/glibc/opt/mesa-kgsl/lib/dri"; do
+    [[ -d $candidate ]] || continue
+    for f in "$candidate"/*.so*; do
+      [[ -e $f ]] || continue
+      ln -sfn "$f" "$libs_dir/dri/${f##*/}"
+    done
+  done
+
+  # Private glibc GBM backends.
+  for candidate in "$ROOTFS/usr/lib/gbm" "$PREFIX/glibc/opt/mesa-kgsl/lib/gbm"; do
+    [[ -d $candidate ]] || continue
+    for f in "$candidate"/*.so*; do
+      [[ -e $f ]] || continue
+      ln -sfn "$f" "$libs_dir/gbm/${f##*/}"
+    done
+  done
+}
+
 # Fail early with an actionable message when the Termux/rootfs graphics stack
 # is incomplete. This prevents a silent fallback to swrast/llvmpipe.
 require_graphics_stack() {
   local -a missing=()
   [[ -e "$PREFIX/lib/dri/zink_dri.so" ]] || \
     missing+=("mesa ($PREFIX/lib/dri/zink_dri.so missing)")
-  local have_vk=0
-  [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]] && have_vk=1
-  [[ -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]] && have_vk=1
-  [[ -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" ]] && have_vk=1
-  [[ -f "$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json" ]] && have_vk=1
-  [[ -f "$PREFIX/share/vulkan/icd.d/lvp_icd.json" ]] && have_vk=1
+  local have_vk=0 f
+  for f in \
+    "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" \
+    "$ROOTFS/usr/lib/libvulkan_freedreno.so" \
+    "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_lvp.so" \
+    "$ROOTFS/usr/lib/libvulkan_lvp.so"; do
+    [[ -f $f ]] && have_vk=1
+  done
   ((have_vk)) || \
-    missing+=("Vulkan ICD (mesa-vulkan-icd-freedreno or mesa-vulkan-icd-swrast missing)")
+    missing+=("glibc Vulkan ICD (rootfs libvulkan_freedreno.so or libvulkan_lvp.so missing)")
   if [[ ! -e "$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" &&
         ! -e "$ROOTFS/usr/lib/libEGL_mesa.so.0" ]]; then
     missing+=("rootfs Mesa EGL ($ROOTFS/usr/lib/libEGL_mesa.so.0 missing)")
   fi
   if ((${#missing[@]})); then
-    die "graphics stack is incomplete: ${missing[*]}; Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast; rootfs: proot-distro login archlinuxarm -- pacman -S mesa (then rerun this installer)"
+    die "graphics stack is incomplete: ${missing[*]}; Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast; rootfs: proot-distro login archlinuxarm -- pacman -S mesa vulkan-swrast (then rerun this installer)"
   fi
   if [[ -e /dev/kgsl-3d0 && ! -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]]; then
     warn "KGSL Mesa stack not found: $PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so"
@@ -736,12 +836,10 @@ write_runtime_env() {
   fi
 
   local selected_vk=""
-  if [[ -n $glibc_vk_icd ]]; then
-    selected_vk="$glibc_vk_icd"
-  elif [[ -n $rootfs_vk_icd ]]; then
-    selected_vk="$rootfs_vk_icd"
-  else
-    selected_vk="$(find_vulkan_icd || true)"
+  if [[ -f "$vulkan_dir/freedreno_icd.aarch64.json" ]]; then
+    selected_vk="$vulkan_dir/freedreno_icd.aarch64.json"
+  elif [[ -f "$vulkan_dir/lvp_icd.aarch64.json" ]]; then
+    selected_vk="$vulkan_dir/lvp_icd.aarch64.json"
   fi
 
   tmp="$(mktemp "$TMPDIR/.runtime.env.XXXXXX")"
@@ -764,10 +862,6 @@ write_runtime_env() {
       printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$glibc_gbm"
       printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
       printf 'export GALLIUM_DRIVER=zink\n'
-      if [[ -n $glibc_vk_icd ]]; then
-        printf 'export VK_ICD_FILENAMES=%q\n' "$glibc_vk_icd"
-        printf 'export VK_DRIVER_FILES=%q\n' "$glibc_vk_icd"
-      fi
       # Also set these for children (noctalia-exec)
       printf 'export __EGL_VENDOR_LIBRARY_DIRS=%q\n' "$glibc_egl_dir"
       printf 'export LIBGL_DRIVERS_PATH=%q\n' "$glibc_libgl"
@@ -806,10 +900,6 @@ write_runtime_env() {
       printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$rootfs_gbm"
       printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
       printf 'export GALLIUM_DRIVER=zink\n'
-      if [[ -n $rootfs_vk_icd ]]; then
-        printf 'export VK_ICD_FILENAMES=%q\n' "$rootfs_vk_icd"
-        printf 'export VK_DRIVER_FILES=%q\n' "$rootfs_vk_icd"
-      fi
       printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$rootfs_egl_dir/50_mesa.json"
       # Avoid the KGSL Turnip native dmabuf swapchain SIGBUS; rendering stays
       # on Zink/Turnip, presentation uses Mesa's wl_shm copy path.
@@ -838,6 +928,21 @@ write_runtime_env() {
           printf 'export NOCTALIA_SOFTWARE_FALLBACK=1\n'
           ;;
       esac
+    fi
+    printf 'export NOCTALIA_VULKAN_DIR=%q\n' "$vulkan_dir"
+    if [[ -f "$vulkan_dir/freedreno_icd.aarch64.json" ]]; then
+      printf 'export NOCTALIA_VULKAN_FREEDRENO=%q\n' "$vulkan_dir/freedreno_icd.aarch64.json"
+    fi
+    if [[ -f "$vulkan_dir/lvp_icd.aarch64.json" ]]; then
+      printf 'export NOCTALIA_VULKAN_LVP=%q\n' "$vulkan_dir/lvp_icd.aarch64.json"
+    fi
+    if [[ -d "$libs_dir/dri" ]] && compgen -G "$libs_dir/dri/*.so*" >/dev/null; then
+      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$libs_dir/dri"
+      printf 'export LIBGL_DRIVERS_PATH=%q\n' "$libs_dir/dri"
+    fi
+    if [[ -d "$libs_dir/gbm" ]] && compgen -G "$libs_dir/gbm/*.so*" >/dev/null; then
+      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$libs_dir/gbm"
+      printf 'export GBM_BACKENDS_PATH=%q\n' "$libs_dir/gbm"
     fi
     printf 'export NOCTALIA_HAS_QT=%d\n' "$has_qt"
     if ((has_qt)); then
@@ -1167,6 +1272,9 @@ fi
 : "${LIBGL_ALWAYS_INDIRECT:=0}"
 export MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MESA_VK_WSI_DEBUG TU_DEBUG ZINK_DESCRIPTORS
 export LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT
+if [[ ${NOCTALIA_EGL_DEBUG:-0} == 1 ]]; then
+  export EGL_LOG_LEVEL=debug
+fi
 
 if [[ -n ${NOCTALIA_EGL_DIR:-} && ! -d $NOCTALIA_EGL_DIR ]]; then
   printf 'error: NOCTALIA_EGL_DIR does not exist: %s\n' "$NOCTALIA_EGL_DIR" >&2
@@ -1196,16 +1304,28 @@ fi
 
 # Vulkan ICD fallback: prefer Turnip; use lavapipe only when no freedreno ICD
 # exists so Noctalia can still initialize EGL instead of failing hard.
-if [[ -z ${VK_ICD_FILENAMES:-} || ! -f ${VK_ICD_FILENAMES:-} ]]; then
+_vk_invalid=0
+if [[ -n ${VK_ICD_FILENAMES:-} ]]; then
+  if [[ ! -f $VK_ICD_FILENAMES || $VK_ICD_FILENAMES == "$PREFIX/share/vulkan/icd.d/"* ]]; then
+    _vk_invalid=1
+  else
+    _vk_lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$VK_ICD_FILENAMES" | head -1)"
+    if [[ $_vk_lib == "$PREFIX/lib/"* || $_vk_lib == /system/* ]]; then
+      _vk_invalid=1
+    fi
+  fi
+else
+  _vk_invalid=1
+fi
+
+if ((_vk_invalid)); then
   _vk_icd=""
   for _candidate in \
-    "$PREFIX/glibc/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
-    "$NOCTALIA_ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json" \
-    "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
-    "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" \
-    "$PREFIX/share/vulkan/icd.d/lvp_icd.aarch64.json" \
-    "$PREFIX/share/vulkan/icd.d/lvp_icd.json"; do
-    if [[ -f $_candidate ]]; then
+    "${NOCTALIA_VULKAN_FREEDRENO:-}" \
+    "$PREFIX/libexec/mango-termux/vulkan/icd.d/freedreno_icd.aarch64.json" \
+    "${NOCTALIA_VULKAN_LVP:-}" \
+    "$PREFIX/libexec/mango-termux/vulkan/icd.d/lvp_icd.aarch64.json"; do
+    if [[ -n $_candidate && -f $_candidate ]]; then
       _vk_icd="$_candidate"
       break
     fi
@@ -1213,19 +1333,20 @@ if [[ -z ${VK_ICD_FILENAMES:-} || ! -f ${VK_ICD_FILENAMES:-} ]]; then
   if [[ -n $_vk_icd ]]; then
     export VK_ICD_FILENAMES="$_vk_icd"
     export VK_DRIVER_FILES="$_vk_icd"
+    printf 'warning: ignoring a Bionic or missing Vulkan ICD; using private glibc ICD: %s\n' "$_vk_icd" >&2
     case "$_vk_icd" in
       *lvp*)
         export LIBGL_ALWAYS_SOFTWARE=1
         export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
         export GALLIUM_DRIVER=llvmpipe
-        printf 'warning: no Turnip ICD found; using software fallback: %s\n' "$_vk_icd" >&2
+        printf 'warning: no Turnip ICD found; using software fallback\n' >&2
         ;;
     esac
   else
-    printf 'warning: no Vulkan ICD found; install mesa-vulkan-icd-freedreno\n' >&2
+    printf 'warning: no private glibc Vulkan ICD found; repair the rootfs Vulkan drivers\n' >&2
   fi
 fi
-unset _vk_icd _candidate 2>/dev/null || true
+unset _vk_invalid _vk_lib _vk_icd _candidate 2>/dev/null || true
 
 if [[ -n ${NOCTALIA_EGL_LIB:-} && ! -e $NOCTALIA_EGL_LIB ]]; then
   printf 'warning: private patched libEGL missing: %s\n' "$NOCTALIA_EGL_LIB" >&2
@@ -1326,6 +1447,7 @@ print_launch_env() {
     "${NOCTALIA_EGL_LIB:-?}" "${NOCTALIA_EGL_MANIFEST:-?}" >&2
   printf 'noctalia: VK_ICD=%s LIBGL_ALWAYS_SOFTWARE=%s\n' \
     "${VK_ICD_FILENAMES:-?}" "${LIBGL_ALWAYS_SOFTWARE:-?}" >&2
+  printf 'noctalia: vulkan_dir=%s\n' "${NOCTALIA_VULKAN_DIR:-?}" >&2
 }
 
 show_egl_diagnostics() {
@@ -1346,10 +1468,29 @@ show_egl_diagnostics() {
   fi
   printf '  VK_ICD_FILENAMES=%s\n' "${VK_ICD_FILENAMES:-}" >&2
   printf '  VK_DRIVER_FILES=%s\n' "${VK_DRIVER_FILES:-}" >&2
+  for _icd in ${VK_ICD_FILENAMES:-} ${VK_DRIVER_FILES:-}; do
+    [[ -n $_icd ]] || continue
+    if [[ -f $_icd ]]; then
+      _lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_icd" | head -1)"
+      if [[ -n $_lib && $_lib != /* ]]; then
+        _lib="$(dirname "$_icd")/$_lib"
+      fi
+      printf '  ICD: %s\n    %s\n    library: %s (%s)\n' \
+        "$_icd" "$(cat "$_icd" 2>/dev/null)" "$_lib" \
+        "$([[ -e $_lib ]] && echo exists || echo MISSING)" >&2
+    else
+      printf '  ICD missing: %s\n' "$_icd" >&2
+    fi
+  done
+  printf '  NOCTALIA_VULKAN_DIR=%s\n' "${NOCTALIA_VULKAN_DIR:-}" >&2
+  printf '  NOCTALIA_VULKAN_FREEDRENO=%s\n' "${NOCTALIA_VULKAN_FREEDRENO:-}" >&2
+  printf '  NOCTALIA_VULKAN_LVP=%s\n' "${NOCTALIA_VULKAN_LVP:-}" >&2
   printf '  MESA_LOADER_DRIVER_OVERRIDE=%s GALLIUM_DRIVER=%s LIBGL_ALWAYS_SOFTWARE=%s\n' \
     "${MESA_LOADER_DRIVER_OVERRIDE:-}" "${GALLIUM_DRIVER:-}" "${LIBGL_ALWAYS_SOFTWARE:-}" >&2
   printf '  repair: install-noctalia-termux.sh --force --no-integrate\n' >&2
   printf '  or: termux-compat/install-egl-kopper.sh "%s" --force\n' "${NOCTALIA_ROOTFS:-}" >&2
+  printf '  EGL debug: NOCTALIA_EGL_DEBUG=1 noctalia\n' >&2
+  unset _icd _lib 2>/dev/null || true
 }
 
 if [[ ${1:-} == "--diagnose" ]]; then
@@ -2128,14 +2269,23 @@ run_check() {
   fi
 
   if [[ -n $vk_lib ]]; then
-    # Accept either rootfs vulkan lib or native glibc mesa-kgsl build
+    # Accept the private glibc driver or the rootfs/glibc Mesa source.
     local glibc_vk_lib="/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so"
+    local private_vk_lib="$libs_dir/libvulkan_freedreno.so"
     if [[ -f $vulkan_dir/freedreno_icd.aarch64.json ]] &&
-       { grep -Fq "\"library_path\":\"$vk_lib\"" "$vulkan_dir/freedreno_icd.aarch64.json" ||
+       { grep -Fq "\"library_path\":\"$private_vk_lib\"" "$vulkan_dir/freedreno_icd.aarch64.json" ||
+         { [[ -n $vk_lib ]] && grep -Fq "\"library_path\":\"$vk_lib\"" "$vulkan_dir/freedreno_icd.aarch64.json"; } ||
          grep -Fq "\"library_path\":\"$glibc_vk_lib\"" "$vulkan_dir/freedreno_icd.aarch64.json"; }; then
       check_pass "Vulkan ICD: $vulkan_dir/freedreno_icd.aarch64.json"
     else
       check_fail "Vulkan ICD missing or incorrect: $vulkan_dir/freedreno_icd.aarch64.json"
+    fi
+    if [[ -f $vulkan_dir/lvp_icd.aarch64.json ]]; then
+      if grep -Fq "\"library_path\":\"$libs_dir/libvulkan_lvp.so\"" "$vulkan_dir/lvp_icd.aarch64.json"; then
+        check_pass "Vulkan lvp ICD: $vulkan_dir/lvp_icd.aarch64.json"
+      else
+        check_fail "Vulkan lvp ICD incorrect: $vulkan_dir/lvp_icd.aarch64.json"
+      fi
     fi
   fi
 
@@ -2287,6 +2437,7 @@ setup_assets_links
 build_patched_cache
 install_egl_kopper
 install_private_egl
+install_private_vulkan
 write_runtime_env
 
 migrate_noctalia_dirs

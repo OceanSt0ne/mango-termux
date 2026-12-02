@@ -228,12 +228,22 @@ also copies the patched prebuilt to
 `__EGL_VENDOR_LIBRARY_FILENAMES` from that private manifest, so the glibc process never loads an
 unpatched rootfs or stock `libEGL_mesa` (the cause of `fatal: eglInitialize failed`).
 
+The installer also copies the glibc `libvulkan_freedreno.so` and `libvulkan_lvp.so` into
+`$PREFIX/libexec/mango-termux/rootfs-libs/`, writes private glibc manifests
+`$PREFIX/libexec/mango-termux/vulkan/icd.d/freedreno_icd.aarch64.json` and
+`lvp_icd.aarch64.json`, and sets `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` to the private Freedreno
+manifest. It never points at `$PREFIX/share/vulkan/icd.d`: those Bionic Termux manifests cannot be
+loaded by glibc Mesa/Zink. `LIBGL_DRIVERS_PATH` and `GBM_BACKENDS_PATH` also point to
+`rootfs-libs/dri`/`rootfs-libs/gbm`, so `zink_dri.so` is the glibc copy.
+
 If the native glibc Turnip is absent, it falls back to the rootfs Mesa; the rootfs Turnip must be
-built with KGSL support (`termux-compat/build-arch-turnip.sh`). If no Turnip ICD exists at all, the
-wrapper selects the Termux `lvp_icd` and sets `LIBGL_ALWAYS_SOFTWARE=1` and
-`MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` with a warning, so Noctalia still starts instead of failing
-EGL. On an EGL initialization failure the wrapper prints the EGL/Vulkan paths, whether the private
-libEGL contains `mango-egl-kopper`, the manifest contents, and repair commands.
+built with KGSL support (`termux-compat/build-arch-turnip.sh`). The installer best-effort installs
+`vulkan-swrast` in the rootfs for the glibc `lvp_icd` fallback
+(`NOCTALIA_SKIP_ROOTFS_PACKAGES=1` skips it). If no Turnip ICD exists, the wrapper selects `lvp_icd`
+and sets `LIBGL_ALWAYS_SOFTWARE=1`/`MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` with a warning, so Noctalia
+still starts. On an EGL initialization failure the wrapper prints the EGL/Vulkan paths, the private
+libEGL marker, the ICD JSON and target `.so`, and repair commands. `NOCTALIA_EGL_DEBUG=1 noctalia`
+adds Mesa EGL debug logs.
 
 The prebuilt `libEGL` links against the exact rootfs Mesa `libgallium-*`; if a rootfs Mesa update
 changes the soname, the installer reports a version mismatch. Rebuild the prebuilt or pin the
@@ -242,14 +252,18 @@ matching Mesa in the rootfs.
 Check the active values:
 
 ```bash
-grep -E 'MESA_VK_WSI_DEBUG|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER' \
+grep -E 'MESA_VK_WSI_DEBUG|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|VK_ICD_FILENAMES|NOCTALIA_VULKAN|LIBGL_DRIVERS_PATH|GBM_BACKENDS_PATH' \
   "$PREFIX/libexec/mango-termux/runtime.env"
 grep -aq mango-egl-kopper \
-  "$NOCTALIA_ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" && echo "patched libEGL: yes"
+  "$PREFIX/libexec/mango-termux/rootfs-libs/libEGL_mesa.so.0" && echo "patched private libEGL: yes"
+ls -l "$PREFIX/libexec/mango-termux/vulkan/icd.d/"
+cat "$PREFIX/libexec/mango-termux/vulkan/icd.d/freedreno_icd.aarch64.json"
 ```
 
 `runtime.env` records `NOCTALIA_ROOTFS`, `NOCTALIA_LOADER`, `NOCTALIA_RPATH`, `NOCTALIA_NATIVE_BIN`,
-`NOCTALIA_ASSETS_DIR`, `NOCTALIA_EGL_DIR`, `NOCTALIA_LIBGL_DRIVERS`, `NOCTALIA_GBM_BACKENDS`, and `NOCTALIA_HAS_QT`.
+`NOCTALIA_ASSETS_DIR`, `NOCTALIA_EGL_LIB`, `NOCTALIA_EGL_MANIFEST`, `NOCTALIA_EGL_DIR`,
+`NOCTALIA_LIBGL_DRIVERS`, `NOCTALIA_GBM_BACKENDS`, `NOCTALIA_VULKAN_DIR`,
+`NOCTALIA_VULKAN_FREEDRENO`, `NOCTALIA_VULKAN_LVP`, and `NOCTALIA_HAS_QT`.
 
 ```bash
 cat "$PREFIX/libexec/mango-termux/runtime.env"
@@ -324,8 +338,9 @@ command -v foot kitty ghostty firefox fish
 ## 8. Verification
 
 - `./install-noctalia-termux.sh --check` prints `OK:` and `FAIL:` lines and checks the system Termux
-  loader (and the private copy when present), Mesa Zink, a usable Vulkan ICD, the rootfs EGL, the
-  patched `libEGL` marker, the private patched `libEGL`/EGL manifest, the rootfs `libstdc++`, private
+  loader (and the private copy when present), Mesa Zink, a usable Vulkan ICD, the private glibc
+  Vulkan ICD manifests (`freedreno`/`lvp`), the rootfs EGL, the patched `libEGL` marker, the private
+  patched `libEGL`/EGL manifest, the rootfs `libstdc++`, private
   links, asset links, Vulkan ICD when present, `libxml2.so.2`, launchers and byte identity,
   `noctalia-exec`, native-only `XDG_DATA_DIRS`, `runtime.env`, the `mics.conf` autostart source, and
   `mango-integrate --check`.
@@ -370,8 +385,10 @@ grep -n '^env=TERMINAL,noctalia-terminal$' "$HOME/.config/mango/env.conf"
 
 - `fatal: eglInitialize failed` or `eglGetDisplay failed`: the wrapper prints the private libEGL,
   EGL manifest, Vulkan ICD, and repair commands. Verify that `NOCTALIA_EGL_LIB` exists and contains
-  `mango-egl-kopper`, then rerun `./install-noctalia-termux.sh --force --no-integrate`. If no Turnip
-  ICD is present, the wrapper selects `lvp_icd` and a software fallback with a warning.
+  `mango-egl-kopper`, then rerun `./install-noctalia-termux.sh --force --no-integrate`. If
+  `VK_ICD_FILENAMES` points under `$PREFIX/share/vulkan/icd.d`, it is a Bionic manifest; the wrapper
+  rejects it and falls back to the private glibc ICD. If no Turnip ICD is present, the wrapper selects
+  the private `lvp_icd` and a software fallback with a warning.
 - `FAIL: no usable Noctalia rootfs found` means no tree passed validation: provide `--rootfs`, set
   `NOCTALIA_ROOTFS`, or let the automatic bootstrap run.
 - `FAIL: rootfs is not usable` and `FAIL: NOCTALIA_ROOTFS is not usable` mean a required rootfs file is
