@@ -342,6 +342,7 @@ Client *get_client_by_id_or_title(const char *arg_id, const char *arg_title);
 struct wlr_box // Computes the centered coordinates of a client.
 client_center_geometry(Client *c, Monitor *tm, struct wlr_box geom,
 					   int32_t offsetx, int32_t offsety);
+void clamp_xwayland_floating_to_usable(Monitor *m);
 /* Helper: Check if rule matches client */
 bool is_window_rule_matches(const ConfigWinRule *r, const char *appid,
 							const char *title);

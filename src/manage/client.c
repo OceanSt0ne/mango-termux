@@ -1051,6 +1051,36 @@ client_center_geometry(Client *c, Monitor *tm, struct wlr_box geom,
 	return tempbox;
 }
 
+/* Keep a floating X11 window inside the monitor's usable area (the area left
+ * after layer-shell exclusive zones such as the Noctalia top bar). The window
+ * keeps its requested size; only its position is shifted so it cannot start
+ * above/left of the usable area and is pulled back from the right/bottom edge
+ * when possible. */
+static void clamp_box_to_usable(struct wlr_box *box,
+								const struct wlr_box *usable) {
+	if (!box || !usable || usable->width <= 0 || usable->height <= 0)
+		return;
+
+	if (box->x < usable->x)
+		box->x = usable->x;
+	if (box->y < usable->y)
+		box->y = usable->y;
+
+	if (box->width <= usable->width &&
+		box->x + box->width > usable->x + usable->width) {
+		box->x = usable->x + usable->width - box->width;
+	}
+	if (box->height <= usable->height &&
+		box->y + box->height > usable->y + usable->height) {
+		box->y = usable->y + usable->height - box->height;
+	}
+
+	if (box->x < usable->x)
+		box->x = usable->x;
+	if (box->y < usable->y)
+		box->y = usable->y;
+}
+
 /* Helper: Check if rule matches client */
 bool is_window_rule_matches(const ConfigWinRule *r, const char *appid,
 							const char *title) {
@@ -1748,6 +1778,13 @@ void client_set_rules(Client *c, Monitor **rule_mon, uint32_t *rule_tags) {
 		c->float_geom = c->geom;
 	}
 
+	/* X11 apps often request (0,0). A floating managed window must still be
+	 * kept inside the usable area so it does not start under/over the top bar. */
+	if (client_is_x11(c) && c->isfloating && mon) {
+		clamp_box_to_usable(&c->geom, &mon->w);
+		c->float_geom = c->geom;
+	}
+
 	/*-----------------------apply rule action-------------------------*/
 
 	// rule action only apply after map not apply in the init commit
@@ -1989,12 +2026,25 @@ bool client_init_unmanaged(Client *c) {
 	if (client_is_unmanaged(c)) {
 #ifdef XWAYLAND
 		/* Unmanaged clients always are floating */
+		c->isfloating = 1;
 		xwayland_apply_scale(c);
 		/* After applying the scale, recompute c->geom (logical size). */
 		client_get_geometry(c, &c->geom);
 		struct wlr_box geo = c->geom;
-		fix_xwayland_coordinate(&geo);
+		Client *parent = client_get_parent(c);
+		if (parent) {
+			/* Override-redirect child coordinates are relative to the parent. */
+			geo.x += parent->geom.x + parent->bw;
+			geo.y += parent->geom.y + parent->bw;
+		} else {
+			fix_xwayland_coordinate(&geo);
+		}
+		c->geom = c->float_geom = geo;
 		struct wlr_box xgeo = geo;
+		if (parent) {
+			xgeo.x -= parent->geom.x + parent->bw;
+			xgeo.y -= parent->geom.y + parent->bw;
+		}
 		xwayland_logical_to_x11(&xgeo, c->xwayland_scale);
 		wlr_scene_node_set_position(&c->scene->node, geo.x, geo.y);
 		wlr_xwayland_surface_configure(c->surface.xwayland, xgeo.x, xgeo.y,
@@ -2007,7 +2057,14 @@ bool client_init_unmanaged(Client *c) {
 		client_update_xwayland_dest_size(c);
 		LISTEN(&c->surface.xwayland->events.set_geometry, &c->set_geometry,
 			   handle_xwayland_surface_set_geometry);
-		wlr_scene_node_reparent(&c->scene->node, server.layers[LyrOverlay]);
+		/* Child menus/tooltips stay above the bar; a top-level
+		 * override-redirect window is treated as a normal floating window so
+		 * the layer-shell top bar remains above it. */
+		uint32_t layer =
+			parent ? LyrOverlay
+				   : (c->surface.xwayland->fullscreen ? LyrFullscreen
+													  : LyrFloat);
+		wlr_scene_node_reparent(&c->scene->node, server.layers[layer]);
 		if (client_wants_focus(c)) {
 			client_focus(c, 1);
 			server.exclusive_focus = c;
@@ -2027,10 +2084,54 @@ void client_set_xwayland(Client *c) {
 		 * overwrite it with transient arranged geometry here, otherwise X11
 		 * windows mapped while in overview, and terminals restored after a
 		 * swallowed X11 window closes, keep a stale tiny overview card. */
+		float old_scale = c->xwayland_scale;
 		xwayland_apply_scale(c);
+		/* If the monitor was not selected yet when client_get_geometry()
+		 * ran, the initial X11 size was treated as scale 1. Recompute a
+		 * floating window from the real surface size now that the monitor
+		 * scale is known, so it is not displayed enlarged (or shrunk) by the
+		 * scale factor. Tiled windows are sized by the layout instead. */
+		if (c->xwayland_scale != old_scale && c->isfloating &&
+			!c->iscustomsize) {
+			struct wlr_box geom;
+			client_get_geometry(c, &geom);
+			geom.width += 2 * c->bw;
+			geom.height += 2 * c->bw;
+			if (!c->iscustompos)
+				geom = client_center_geometry(c, c->mon, geom, 0, 0);
+			if (c->mon)
+				clamp_box_to_usable(&geom, &c->mon->w);
+			c->geom = c->float_geom = geom;
+		}
 #endif
 	}
 }
+
+/* Re-place floating X11 windows when the monitor's usable area changes (for
+ * example when the Noctalia top bar maps and reserves its exclusive zone).
+ * Windows opened before the bar have their geometry clamped to the old,
+ * full-monitor area; without this they stay under/over the bar. */
+void clamp_xwayland_floating_to_usable(Monitor *m) {
+	Client *c;
+	if (!m)
+		return;
+
+	wl_list_for_each(c, &server.clients, link) {
+		if (!c || !c->scene || c->mon != m)
+			continue;
+		if (!client_is_x11(c) || !c->isfloating ||
+			client_is_unmanaged(c))
+			continue;
+
+		struct wlr_box old = c->geom;
+		clamp_box_to_usable(&c->geom, &m->w);
+		if (!wlr_box_equal(&old, &c->geom)) {
+			c->float_geom = c->geom;
+			resize(c, c->geom, (ResizeOpts){.interact = 0});
+		}
+	}
+}
+
 bool xwayland_scene_buffer_point_accepts_input(struct wlr_scene_buffer *buffer,
 											   double *sx, double *sy) {
 	struct wlr_scene_surface *scene_surface =
@@ -4362,6 +4463,15 @@ void client_add_jump_label_node(Client *c) {
 uint32_t client_target_layer(Client *c) {
 	bool special_overlay = (c->tags & TAG0_MASK);
 
+#ifdef XWAYLAND
+	if (client_is_unmanaged(c)) {
+		return c->surface.xwayland->parent
+				   ? LyrOverlay
+				   : (c->surface.xwayland->fullscreen ? LyrFullscreen
+													  : LyrFloat);
+	}
+#endif
+
 	if (c->isoverlay)
 		return special_overlay ? LyrSpecialOverlay : LyrOverlay;
 
@@ -4905,7 +5015,9 @@ void handle_xwayland_surface_request_configure(struct wl_listener *listener,
 	/* event is in X11 physical sizes; convert back to Wayland logical
 	 * coordinates. */
 	xwayland_x11_to_logical(&new_geo, c->xwayland_scale);
-	fix_xwayland_coordinate(&new_geo);
+	Client *parent = client_get_parent(c);
+	if (!client_is_unmanaged(c) || !parent)
+		fix_xwayland_coordinate(&new_geo);
 
 	if (!client_surface(c) || !client_surface(c)->mapped) {
 		struct wlr_box xgeo = new_geo;
@@ -4922,7 +5034,16 @@ void handle_xwayland_surface_request_configure(struct wl_listener *listener,
 		return;
 
 	if (client_is_unmanaged(c)) {
+		if (parent) {
+			/* Override-redirect child coordinates are relative to the parent. */
+			new_geo.x += parent->geom.x + parent->bw;
+			new_geo.y += parent->geom.y + parent->bw;
+		}
 		struct wlr_box xgeo = new_geo;
+		if (parent) {
+			xgeo.x -= parent->geom.x + parent->bw;
+			xgeo.y -= parent->geom.y + parent->bw;
+		}
 		xwayland_logical_to_x11(&xgeo, c->xwayland_scale);
 		wlr_scene_node_set_position(&c->scene->node, new_geo.x, new_geo.y);
 		wlr_xwayland_surface_configure(c->surface.xwayland, xgeo.x, xgeo.y,
@@ -4943,6 +5064,8 @@ void handle_xwayland_surface_request_configure(struct wl_listener *listener,
 		new_geo.width = new_geo.width + c->bw * 2;
 		new_geo.height = new_geo.height + c->bw * 2;
 		fix_xwayland_coordinate(&new_geo);
+		if (c->mon)
+			clamp_box_to_usable(&new_geo, &c->mon->w);
 
 		resize(c,
 			   (struct wlr_box){.x = new_geo.x,
@@ -5095,6 +5218,13 @@ void handle_xwayland_surface_set_geometry(struct wl_listener *listener,
 	/* xwayland->x/y are X11 physical sizes; convert back to Wayland logical
 	 * coordinates. */
 	xwayland_x11_to_logical(&geo, c->xwayland_scale);
+	Client *parent = client_get_parent(c);
+	if (parent) {
+		/* Override-redirect child coordinates are relative to the parent. */
+		geo.x += parent->geom.x + parent->bw;
+		geo.y += parent->geom.y + parent->bw;
+	}
+	c->geom = c->float_geom = geo;
 	wlr_scene_node_set_position(&c->scene->node, geo.x, geo.y);
 	pointer_process_motion(0, NULL, 0, 0, 0, 0);
 }
