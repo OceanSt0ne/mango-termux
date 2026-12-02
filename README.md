@@ -60,7 +60,7 @@ Limitations:
 Install the build dependencies:
 
 ```bash
-apt install x11-repo
+apt install x11-repo tur-repo
 apt update
 apt install termux-x11-nightly
 apt install clang pkg-config ninja patchelf git python-pip \
@@ -75,7 +75,9 @@ python -m pip install meson
 For native Noctalia, also install the loader, rootfs helper, and recommended terminal:
 
 ```bash
-apt install glibc-runner proot-distro foot
+apt install glibc-repo proot-distro foot
+apt update
+apt install glibc-runner
 ```
 
 `mesa-dev` provides `gbm.h`; missing it is a common build error.
@@ -138,7 +140,7 @@ commands in Termux one block at a time; do not type the comments.
 3. Install the build dependencies and the X11 packages (the full explanation is in section 2):
 
    ```bash
-   apt install -y x11-repo
+   apt install -y x11-repo tur-repo
    apt update
    apt install -y termux-x11-nightly clang pkg-config ninja patchelf python-pip \
      wlroots libwayland libwayland-protocols libxkbcommon libpixman \
@@ -209,7 +211,9 @@ additionally needs the custom wlroots-termux and the patched `libEGL`.
 1. Install the extra packages:
 
    ```bash
-   apt install -y glibc-runner proot-distro foot
+   apt install -y glibc-repo proot-distro foot
+   apt update
+   apt install -y glibc-runner
    ```
 
 2. Clone and build the custom wlroots-termux:
@@ -413,6 +417,10 @@ Noctalia becomes black or transparent.
   `WLR_SHM_8BIT_ONLY=1` are compositor-session variables, not Noctalia variables.
 - The custom `wlroots-termux` fork is required for a stable output swapchain; see section 8.
 
+The prebuilt `libEGL` links against the exact rootfs Mesa `libgallium-*`. If a rootfs Mesa update
+changes that soname, the installer reports a version mismatch; rebuild
+`termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt` or pin the matching rootfs Mesa.
+
 Rendering performance:
 
 - Optimized blur (`blur_optimized=1`) caches the wallpaper texture and re-renders it only on partial damage. Window open animations keep blur strength constant (`wlr_scene_blur_set_strength(c->blur, 1.0f)`) and fade with alpha only, so the optimized blur is not invalidated per frame.
@@ -471,11 +479,13 @@ Rootfs discovery order:
 3. `$PREFIX/var/lib/proot-distro/installed-rootfs/*`
 4. `$PREFIX/var/lib/proot-distro/containers/*/rootfs`
 
-The installer requires `glibc-runner` and exits with an `apt install glibc-runner` hint when the loader is missing. It bootstraps the `menci/archlinuxarm` image and Noctalia when no usable rootfs exists (network required); `--no-bootstrap` makes that an error. It:
+The installer requires `glibc-runner` and exits with a `glibc-repo`/`glibc-runner` installation hint when the system loader is missing. It bootstraps the `menci/archlinuxarm` image and Noctalia when no usable rootfs exists (network required); `--no-bootstrap` makes that an error. It:
 
 - builds a private runtime under `$PREFIX/libexec/mango-termux`;
 - copies required rootfs libraries into `rootfs-libs`;
-- uses `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`;
+- checks `$PREFIX/glibc/lib/ld-linux-aarch64.so.1` (from `glibc-runner`) and copies it into
+  `$PREFIX/libexec/mango-termux/termux-glibc-libs/`; the check uses the system copy, so a fresh
+  install works before the private directory exists;
 - creates a patched fallback cache with `patchelf` when possible;
 - writes `runtime.env`;
 - installs the patched rootfs `libEGL` via `termux-compat/install-egl-kopper.sh` and writes
@@ -485,6 +495,13 @@ The installer requires `glibc-runner` and exits with an `apt install glibc-runne
 - installs the `noctalia` and `mango-noctalia` launchers;
 - installs `noctalia-exec` and `noctalia-terminal`;
 - clears foreign IM/XKB variables and restores native XKB paths for children.
+
+Before rebuilding the private runtime, the installer checks that `mesa` provides
+`$PREFIX/lib/dri/zink_dri.so`, `mesa-vulkan-icd-freedreno` provides
+`$PREFIX/lib/libvulkan_freedreno.so`, and the rootfs provides `libEGL_mesa.so.0`. It then installs and
+verifies the patched `libEGL` marker (`mango-egl-kopper`). If the rootfs Turnip lacks KGSL support and
+the native glibc Turnip is absent, it warns you to run
+`termux-compat/build-arch-turnip.sh`; otherwise Noctalia may fall back to `llvmpipe`.
 
 ```bash
 ./install-noctalia-termux.sh
@@ -583,7 +600,17 @@ Common issues:
 - An X11 app opens on the outer `:0`: make sure it inherits `DISPLAY=:1` from the Mango session, and rebuild with Xwayland enabled.
 - Firefox WebGL fails: run `mango-integrate`, then `termux-compat/install-firefox-webgl.sh`, and restart the session.
 - Noctalia has no rootfs: use `--bootstrap-rootfs` or `--rootfs`; validate with `--check`; `patchelf` is needed for the fallback binary.
-- `FAIL: Termux loader missing` or `Termux glibc loader not found`: install the loader with `apt install glibc-runner`, then rerun the installer.
+- `FAIL: Termux loader missing` or `Termux glibc loader not found`: install the loader with
+  `apt install glibc-repo && apt update && apt install glibc-runner`, then rerun the installer. If
+  `glibc-runner` is already installed but the error persists, update this repository: the installer
+  checks `$PREFIX/glibc/lib/ld-linux-aarch64.so.1` first and copies it to
+  `$PREFIX/libexec/mango-termux/termux-glibc-libs/`.
+- `rootfs Turnip has no KGSL support`: run `termux-compat/build-arch-turnip.sh` (it builds Turnip with
+  `/dev/kgsl-3d0` support), or install the native glibc Turnip stack; otherwise Noctalia may be black
+  or use `llvmpipe`.
+- `rootfs Mesa EGL missing` or `graphics stack is incomplete`: install Termux Mesa/Turnip with
+  `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno`, and
+  Mesa in the rootfs with `proot-distro login archlinuxarm -- pacman -S mesa`.
 - `fatal: could not locate library assets`: rerun `./install-noctalia-termux.sh`; verify that `$PREFIX/glibc/lib/assets` and `$PREFIX/glibc/share/noctalia/assets` point to `$ROOTFS/usr/share/noctalia/assets`. Noctalia 5.6 ignores `NOCTALIA_ASSETS_DIR` for this lookup.
 - Noctalia does not autostart: the installer or `mango-integrate` must leave `exec=noctalia` in `mics.conf` and `source=./mics.conf` in `config.conf`; `--check` reports a missing source.
 - No `noctalia msg` keybindings work: they are not installed by default. Add optional bindings manually if wanted.

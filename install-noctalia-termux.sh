@@ -35,6 +35,10 @@ Options:
   --quiet             Suppress normal output
   -h, --help          Show this help
 
+Requirements: glibc-runner (apt install glibc-repo && apt update && apt install glibc-runner),
+a usable rootfs, and Termux Mesa/Turnip
+(apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno).
+
 The rootfs is discovered from --rootfs, NOCTALIA_ROOTFS,
 $PREFIX/var/lib/proot-distro/installed-rootfs/*, then
 $PREFIX/var/lib/proot-distro/containers/*/rootfs.
@@ -172,6 +176,25 @@ required_lib() {
       return 0
       ;;
   esac
+  return 1
+}
+
+# Locate the system Termux glibc loader provided by glibc-runner. The private
+# copy under $termux_glibc_libs is created later by setup_private_runtime; this
+# helper must be checked first so a fresh install does not fail before the copy.
+find_system_termux_loader() {
+  local candidate
+  for candidate in \
+    "$PREFIX/glibc/lib/ld-linux-aarch64.so.1" \
+    "$PREFIX/glibc/lib/ld.so" \
+    "$PREFIX/glibc/lib64/ld-linux-aarch64.so.1" \
+    "$PREFIX/lib/ld-linux-aarch64.so.1" \
+    "$PREFIX/lib64/ld-linux-aarch64.so.1"; do
+    if [[ -x $candidate ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -318,31 +341,47 @@ setup_private_runtime() {
 
   mkdir -p "$priv_dir" "$libs_dir" "$egl_dir" "$vulkan_dir" "$termux_glibc_libs"
 
-  # Create filtered Termux glibc libs directory (exclude ld scripts like libc.so, libm.so, etc.)
-  # to avoid "invalid ELF header" when dynamic linker finds ld scripts instead of real ELF libs.
-  # COPY the loader (ld-linux-aarch64.so.1) instead of symlinking so its "origin" directory
-  # becomes the system default search path, avoiding the raw glibc lib dir with ld scripts.
-  # Also add unversioned soname symlinks (libc.so -> libc.so.6, libm.so -> libm.so.6, etc.)
-  # so the dynamic loader finds them in RPATH before falling back to system paths with ld scripts.
-  if [[ ! -e "$termux_glibc_libs/ld-linux-aarch64.so.1" ]]; then
-    for f in "$PREFIX/glibc/lib"/*.so*; do
-      if head -c 4 "$f" 2>/dev/null | grep -q $'\x7fELF'; then
-        if [[ "${f##*/}" == "ld-linux-aarch64.so.1" ]]; then
-          cp -f "$f" "$termux_glibc_libs/ld-linux-aarch64.so.1"
-        else
-          ln -sfn "$f" "$termux_glibc_libs/${f##*/}"
-        fi
-      fi
-    done
-    # Add unversioned soname symlinks (libc.so -> libc.so.6, libm.so -> libm.so.6, etc.)
-    # so dynamic loader finds them in RPATH before falling back to system paths with ld scripts.
-    for soname in libc.so.6 libm.so.6 libpthread.so.0 librt.so.1 libdl.so.2 libgcc_s.so.1; do
-      if [[ -e "$termux_glibc_libs/$soname" ]]; then
-        unversioned="${soname%.*}"  # e.g., libc.so.6 -> libc.so
-        ln -sfn "$soname" "$termux_glibc_libs/$unversioned"
-      fi
-    done
+  # Locate the system Termux glibc loader (glibc-runner) before creating the
+  # private copy. This function is also called from the main flow, but keep the
+  # fallback here so setup_private_runtime works when invoked directly.
+  if [[ -z ${SYSTEM_TERMUX_LOADER:-} ]]; then
+    SYSTEM_TERMUX_LOADER="$(find_system_termux_loader || true)"
   fi
+  if [[ -z ${SYSTEM_TERMUX_LOADER:-} ]]; then
+    die "Termux glibc loader missing: checked $PREFIX/glibc/lib/ld-linux-aarch64.so.1 and other Termux glibc paths (install it with: apt install glibc-repo && apt update && apt install glibc-runner)"
+  fi
+
+  # Create a filtered Termux glibc libs directory (exclude ld scripts like
+  # libc.so/libm.so to avoid "invalid ELF header"). COPY the loader instead of
+  # symlinking it so its $ORIGIN becomes this private directory. Refresh the
+  # symlinks on every run so glibc-runner updates are picked up.
+  local f soname unversioned glibc_lib_dir
+  glibc_lib_dir="$(dirname "$SYSTEM_TERMUX_LOADER")"
+  for f in "$glibc_lib_dir"/*.so*; do
+    [[ -e $f ]] || continue
+    if head -c 4 "$f" 2>/dev/null | grep -q $'\x7fELF'; then
+      if [[ "${f##*/}" == "ld-linux-aarch64.so.1" || "$f" -ef "$SYSTEM_TERMUX_LOADER" ]]; then
+        if [[ ! -e "$termux_loader" || "$f" -nt "$termux_loader" ]]; then
+          cp -f "$f" "$termux_loader"
+          chmod 0755 "$termux_loader"
+        fi
+      else
+        ln -sfn "$f" "$termux_glibc_libs/${f##*/}"
+      fi
+    fi
+  done
+  # Ensure the loader exists even if the system path was ld.so or another name.
+  if [[ ! -e "$termux_loader" ]]; then
+    cp -f "$SYSTEM_TERMUX_LOADER" "$termux_loader"
+    chmod 0755 "$termux_loader"
+  fi
+  # Add unversioned soname symlinks (libc.so -> libc.so.6, libm.so -> libm.so.6).
+  for soname in libc.so.6 libm.so.6 libpthread.so.0 librt.so.1 libdl.so.2 libgcc_s.so.1; do
+    if [[ -e "$termux_glibc_libs/$soname" ]]; then
+      unversioned="${soname%.*}"  # e.g., libc.so.6 -> libc.so
+      ln -sfn "$soname" "$termux_glibc_libs/$unversioned"
+    fi
+  done
 
   for pattern in "${runtime_libs[@]}"; do
     find_lib_paths "$pattern"
@@ -378,46 +417,54 @@ setup_private_runtime() {
   fi
 
   local egl_lib="" vk_lib=""
-  egl_lib="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0"
   vk_lib="$(first_lib 'libvulkan_freedreno.so' || true)"
 
-  # Write EGL manifest to glibc mesa-kgsl directory (where runtime env expects it)
-  # Point to REAL libEGL_mesa.so.0 in Arch rootfs
+  # Prefer the native glibc mesa-kgsl tree only when it is actually complete.
+  # Do not create a fake share/glvnd tree on a clean system: otherwise
+  # write_runtime_env would pick the glibc branch with non-existent lib/dri.
   local glibc_mesa_kgsl="/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl"
   local glibc_egl_dir="$glibc_mesa_kgsl/share/glvnd/egl_vendor.d"
   local glibc_vulkan_dir="$glibc_mesa_kgsl/share/vulkan/icd.d"
-  mkdir -p "$glibc_egl_dir" "$glibc_vulkan_dir"
+  local have_glibc_mesa=0
+  [[ -d "$glibc_mesa_kgsl/lib/dri" ]] && have_glibc_mesa=1
+  if ((have_glibc_mesa)); then
+    mkdir -p "$glibc_egl_dir" "$glibc_vulkan_dir"
+  fi
 
-  # Use the REAL libEGL_mesa.so.0 from Arch rootfs directly (no wrapper)
-  local rootfs_egl_lib="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0"
+  # Use the real libEGL_mesa.so.0 from the selected rootfs directly.
+  local rootfs_egl_lib="$ROOTFS/usr/lib/libEGL_mesa.so.0"
   egl_lib="$rootfs_egl_lib"
 
   if [[ -f $egl_lib ]]; then
     printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
-      "$egl_lib" >"$glibc_egl_dir/50_mesa.json"
-    # Also write to priv_dir for backward compatibility
-    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
       "$egl_lib" >"$egl_dir/50_mesa.json"
+    if ((have_glibc_mesa)); then
+      printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
+        "$egl_lib" >"$glibc_egl_dir/50_mesa.json"
+    fi
   else
     warn "rootfs does not provide libEGL_mesa.so.0; EGL manifest not written"
   fi
 
-  # Vulkan ICD: use native glibc mesa-kgsl build's libvulkan_freedreno.so (Turnip)
+  # Vulkan ICD: prefer the native glibc mesa-kgsl Turnip when present.
   local glibc_vk_lib="$glibc_mesa_kgsl/lib/libvulkan_freedreno.so"
   if [[ -f $glibc_vk_lib ]]; then
     # api_version 1.4.363 - matches what Turnip KGSL reports for Adreno 735
     # TU_DEBUG=noconform,sysmem enables Vulkan 1.3+ features required by Zink
     printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.4.363"}}\n' \
-      "$glibc_vk_lib" >"$glibc_vulkan_dir/freedreno_icd.aarch64.json"
-    # Also write to priv_dir for backward compatibility
-    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.4.363"}}\n' \
       "$glibc_vk_lib" >"$vulkan_dir/freedreno_icd.aarch64.json"
+    if ((have_glibc_mesa)); then
+      printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.4.363"}}\n' \
+        "$glibc_vk_lib" >"$glibc_vulkan_dir/freedreno_icd.aarch64.json"
+    fi
   elif [[ -n $vk_lib ]]; then
-    # Fallback to rootfs vulkan lib
-    printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
-      "$vk_lib" >"$glibc_vulkan_dir/freedreno_icd.aarch64.json"
+    # Fallback to the rootfs Vulkan ICD.
     printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
       "$vk_lib" >"$vulkan_dir/freedreno_icd.aarch64.json"
+    if ((have_glibc_mesa)); then
+      printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
+        "$vk_lib" >"$glibc_vulkan_dir/freedreno_icd.aarch64.json"
+    fi
   else
     warn "no libvulkan_freedreno.so found; Vulkan ICD not written"
   fi
@@ -456,12 +503,62 @@ runtime_rpath() {
 
 install_egl_kopper() {
   local helper="$self_dir/termux-compat/install-egl-kopper.sh"
+  local prebuilt="$self_dir/termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt"
+  local target="$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0"
   if [[ ! -x $helper ]]; then
-    warn "EGL kopper helper missing or not executable: $helper"
-    return 0
+    die "EGL kopper helper missing or not executable: $helper (re-clone the repository)"
+  fi
+  if [[ ! -f $prebuilt ]]; then
+    die "patched libEGL prebuilt missing: $prebuilt (re-clone the repository)"
   fi
   if ! "$helper" "$ROOTFS"; then
-    warn "could not install the patched libEGL; Noctalia may show a black window"
+    die "could not install the patched libEGL; Noctalia would render black"
+  fi
+  if ! grep -aq mango-egl-kopper "$target" 2>/dev/null; then
+    die "patched libEGL verification failed: $target (expected marker mango-egl-kopper)"
+  fi
+  # The prebuilt links against the exact rootfs libgallium name. Catch a rootfs
+  # Mesa upgrade before it shows up as a black window at runtime.
+  if command -v readelf >/dev/null 2>&1; then
+    local needed_gallium
+    needed_gallium="$(readelf -d "$prebuilt" 2>/dev/null |
+      sed -n 's/.*NEEDED.*\[\(libgallium[^]]*\)\].*/\1/p' | head -1)"
+    if [[ -n $needed_gallium &&
+          ! -e "$ROOTFS/usr/lib/$needed_gallium" &&
+          ! -e "$libs_dir/$needed_gallium" ]]; then
+      die "rootfs Mesa version mismatch: $needed_gallium not found; install the matching Mesa in the rootfs or rebuild termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt"
+    fi
+  fi
+  info "patched libEGL verified: $target"
+}
+
+# Fail early with an actionable message when the Termux/rootfs graphics stack
+# is incomplete. This prevents a silent fallback to swrast/llvmpipe.
+require_graphics_stack() {
+  local -a missing=()
+  [[ -e "$PREFIX/lib/dri/zink_dri.so" ]] || \
+    missing+=("mesa ($PREFIX/lib/dri/zink_dri.so missing)")
+  [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]] || \
+    missing+=("mesa-vulkan-icd-freedreno ($PREFIX/lib/libvulkan_freedreno.so missing)")
+  if [[ ! -e "$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" &&
+        ! -e "$ROOTFS/usr/lib/libEGL_mesa.so.0" ]]; then
+    missing+=("rootfs Mesa EGL ($ROOTFS/usr/lib/libEGL_mesa.so.0 missing)")
+  fi
+  if ((${#missing[@]})); then
+    die "graphics stack is incomplete: ${missing[*]}; Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno; rootfs: proot-distro login archlinuxarm -- pacman -S mesa (then rerun this installer)"
+  fi
+  if [[ -e /dev/kgsl-3d0 && ! -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]]; then
+    warn "KGSL Mesa stack not found: $PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so"
+    warn "  session GL clients may fall back to llvmpipe; run: $self_dir/termux-compat/install-freedreno-kgsl.sh"
+  fi
+  if [[ ! -f "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" ]]; then
+    local rootfs_vk="$ROOTFS/usr/lib/libvulkan_freedreno.so"
+    if [[ -f $rootfs_vk ]] && ! grep -aq '/dev/kgsl-3d0' "$rootfs_vk"; then
+      warn "rootfs Turnip has no KGSL support: $rootfs_vk"
+      warn "  run: $self_dir/termux-compat/build-arch-turnip.sh (builds KGSL Turnip inside the rootfs)"
+    fi
+    warn "native glibc Turnip not found: $PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so"
+    warn "  Noctalia will use the rootfs Mesa; if it is black or uses llvmpipe, install the glibc KGSL stack."
   fi
 }
 
@@ -511,7 +608,8 @@ write_runtime_env() {
   # Native glibc mesa-kgsl build for Turnip/Zink hardware acceleration
   local glibc_mesa_kgsl="/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl"
   local glibc_egl_dir="" glibc_libgl="" glibc_gbm="" glibc_vk_icd=""
-  if [[ -f "$glibc_mesa_kgsl/share/glvnd/egl_vendor.d/50_mesa.json" ]]; then
+  if [[ -f "$glibc_mesa_kgsl/share/glvnd/egl_vendor.d/50_mesa.json" &&
+        -d "$glibc_mesa_kgsl/lib/dri" ]]; then
     glibc_egl_dir="$glibc_mesa_kgsl/share/glvnd/egl_vendor.d"
   fi
   if [[ -d "$glibc_mesa_kgsl/lib/dri" ]]; then
@@ -665,7 +763,7 @@ build_patched_cache() {
     return 0
   fi
   # Add our EGL wrapper library to intercept eglChooseConfig/eglGetConfigs for 8-bit RGBA8888
-  if ! patchelf --add-needed /data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0 "$tmp"; then
+  if ! patchelf --add-needed "$ROOTFS/usr/lib/libEGL_mesa.so.0" "$tmp"; then
     rm -f "$tmp"
     warn "patchelf failed to add libEGL_mesa_wrap.so"
     return 0
@@ -1472,10 +1570,59 @@ run_check() {
     info "optional proot-distro not found"
   fi
 
-  if [[ -e $termux_loader ]]; then
-    check_pass "Termux loader: $termux_loader"
+  local system_loader="${SYSTEM_TERMUX_LOADER:-}"
+  if [[ -z $system_loader ]]; then
+    system_loader="$(find_system_termux_loader || true)"
+  fi
+  if [[ -n $system_loader ]]; then
+    check_pass "Termux loader: $system_loader"
+    if [[ -e $termux_loader ]]; then
+      check_pass "private Termux loader: $termux_loader"
+    else
+      info "private Termux loader will be created by the installer: $termux_loader"
+    fi
   else
-    check_fail "Termux loader missing: $termux_loader"
+    check_fail "Termux loader missing: checked $PREFIX/glibc/lib/ld-linux-aarch64.so.1 (install it with: apt install glibc-repo && apt update && apt install glibc-runner)"
+  fi
+
+  if [[ -e "$PREFIX/lib/dri/zink_dri.so" ]]; then
+    check_pass "Termux Mesa Zink: $PREFIX/lib/dri/zink_dri.so"
+  else
+    check_fail "Termux Mesa Zink missing: $PREFIX/lib/dri/zink_dri.so (apt install x11-repo tur-repo && apt update && apt install mesa)"
+  fi
+  if [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]]; then
+    check_pass "Freedreno Vulkan ICD: $PREFIX/lib/libvulkan_freedreno.so"
+  else
+    check_fail "Freedreno Vulkan ICD missing: $PREFIX/lib/libvulkan_freedreno.so (apt install x11-repo tur-repo && apt update && apt install mesa-vulkan-icd-freedreno)"
+  fi
+  if [[ -e "$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" ||
+        -e "$ROOTFS/usr/lib/libEGL_mesa.so.0" ]]; then
+    check_pass "rootfs Mesa EGL: $ROOTFS/usr/lib/libEGL_mesa.so.0"
+  else
+    check_fail "rootfs Mesa EGL missing: $ROOTFS/usr/lib/libEGL_mesa.so.0 (run: proot-distro login archlinuxarm -- pacman -S mesa)"
+  fi
+  if [[ -f "$self_dir/termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt" ]]; then
+    check_pass "patched libEGL prebuilt present"
+  else
+    check_fail "patched libEGL prebuilt missing: $self_dir/termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt"
+  fi
+  if [[ -e "$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" ]] &&
+     grep -aq mango-egl-kopper "$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" 2>/dev/null; then
+    check_pass "patched libEGL marker present"
+  else
+    info "patched libEGL will be installed by the installer"
+  fi
+  if [[ -e /dev/kgsl-3d0 ]]; then
+    if [[ -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]]; then
+      check_pass "KGSL Mesa stack: $PREFIX/opt/mesa-kgsl"
+    else
+      check_fail "KGSL Mesa stack missing (run termux-compat/install-freedreno-kgsl.sh)"
+    fi
+  fi
+  if [[ -f "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" ]]; then
+    check_pass "native glibc Turnip: $PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so"
+  else
+    info "native glibc Turnip not found; rootfs Mesa will be used"
   fi
 
   if [[ -e $rootfs/usr/lib/libstdc++.so.6 ]]; then
@@ -1534,7 +1681,7 @@ run_check() {
   fi
 
   # Accept either rootfs library or wrapper library in manifest
-  local wrapper_lib="/data/data/com.termux/files/usr/var/lib/proot-distro/containers/archlinuxarm/rootfs/usr/lib/libEGL_mesa.so.0"
+  local wrapper_lib="$ROOTFS/usr/lib/libEGL_mesa.so.0"
   if [[ -n $egl_lib && -f $egl_dir/50_mesa.json ]] &&
      { grep -Fq "\"library_path\":\"$egl_lib\"" "$egl_dir/50_mesa.json" ||
        grep -Fq "\"library_path\":\"$wrapper_lib\"" "$egl_dir/50_mesa.json"; }; then
@@ -1664,9 +1811,14 @@ fi
 
 info "Noctalia rootfs: $ROOTFS"
 
-if [[ ! -e $termux_loader ]]; then
-  die "Termux glibc loader missing: $termux_loader (install it with: apt install glibc-runner)"
+if [[ -z ${SYSTEM_TERMUX_LOADER:-} ]]; then
+  SYSTEM_TERMUX_LOADER="$(find_system_termux_loader || true)"
 fi
+if [[ -z ${SYSTEM_TERMUX_LOADER:-} ]]; then
+  die "Termux glibc loader missing: checked $PREFIX/glibc/lib/ld-linux-aarch64.so.1 and other Termux glibc paths (install it with: apt install glibc-repo && apt update && apt install glibc-runner)"
+fi
+
+require_graphics_stack
 
 if ((force)); then
   info "rebuilding private runtime: $priv_dir"
@@ -1674,6 +1826,9 @@ if ((force)); then
 fi
 
 setup_private_runtime
+if [[ ! -e $termux_loader ]]; then
+  die "failed to create the private Termux glibc loader: $termux_loader"
+fi
 setup_assets_links
 build_patched_cache
 install_egl_kopper

@@ -60,7 +60,7 @@ Mango — Wayland-композитор, портированный на Termux/A
 Установите зависимости сборки:
 
 ```bash
-apt install x11-repo
+apt install x11-repo tur-repo
 apt update
 apt install termux-x11-nightly
 apt install clang pkg-config ninja patchelf git python-pip \
@@ -75,7 +75,9 @@ python -m pip install meson
 Для нативной Noctalia также установите загрузчик, помощник rootfs и рекомендуемый терминал:
 
 ```bash
-apt install glibc-runner proot-distro foot
+apt install glibc-repo proot-distro foot
+apt update
+apt install glibc-runner
 ```
 
 Пакет `mesa-dev` даёт `gbm.h`; без него сборка падает с ошибкой о недостающем заголовке.
@@ -138,7 +140,7 @@ MANGO_SKIP_FIREFOX_FIX=1 ./build-termux.sh
 3. Установите зависимости сборки и пакеты X11 (подробности — в разделе 2):
 
    ```bash
-   apt install -y x11-repo
+   apt install -y x11-repo tur-repo
    apt update
    apt install -y termux-x11-nightly clang pkg-config ninja patchelf python-pip \
      wlroots libwayland libwayland-protocols libxkbcommon libpixman \
@@ -209,7 +211,9 @@ Noctalia дополнительно требует кастомный wlroots-te
 1. Установите дополнительные пакеты:
 
    ```bash
-   apt install -y glibc-runner proot-distro foot
+   apt install -y glibc-repo proot-distro foot
+   apt update
+   apt install -y glibc-runner
    ```
 
 2. Склонируйте и соберите кастомный wlroots-termux:
@@ -419,6 +423,10 @@ Android-устройстве `/dev/dri/renderD128` недоступен, поэ�
   `WLR_SHM_8BIT_ONLY=1` — переменные сессии композитора, а не Noctalia.
 - Кастомный форк `wlroots-termux` нужен для стабильного swapchain вывода; см. раздел 8.
 
+Prebuilt-`libEGL` линкуется с точным именем `libgallium-*` из rootfs. Если обновление Mesa в rootfs
+меняет soname, установщик сообщает о несовпадении версии; пересоберите
+`termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt` или закрепите соответствующую версию Mesa.
+
 Xwayland:
 
 - Обёртка по умолчанию — `$PREFIX/tmp/mango-xwayland`. Она задаёт `XWAYLAND_NO_GLAMOR=1` и `LIBGL_DRI3_DISABLE=1`, затем запускает `Xwayland +iglx -shm`.
@@ -478,13 +486,15 @@ Noctalia 5.6.x работает в Termux нативно через glibc-заг
 3. `$PREFIX/var/lib/proot-distro/installed-rootfs/*`
 4. `$PREFIX/var/lib/proot-distro/containers/*/rootfs`
 
-Установщику нужен `glibc-runner`; при отсутствии загрузчика он завершается с подсказкой `apt install glibc-runner`. Если подходящего rootfs нет, установщик разворачивает образ `menci/archlinuxarm` и Noctalia (нужна сеть); с `--no-bootstrap` это становится ошибкой.
+Установщику нужен `glibc-runner`; при отсутствии системного загрузчика он завершается с подсказкой установить `glibc-repo` и `glibc-runner`. Если подходящего rootfs нет, установщик разворачивает образ `menci/archlinuxarm` и Noctalia (нужна сеть); с `--no-bootstrap` это становится ошибкой.
 
 Установщик:
 
 - собирает приватную среду в `$PREFIX/libexec/mango-termux`;
 - копирует нужные библиотеки rootfs в `rootfs-libs`;
-- использует `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`;
+- проверяет `$PREFIX/glibc/lib/ld-linux-aarch64.so.1` (из `glibc-runner`) и копирует его в
+  `$PREFIX/libexec/mango-termux/termux-glibc-libs/`; проверка идёт по системному файлу, поэтому
+  первая установка работает до создания приватного каталога;
 - при возможности создаёт пропатченный резервный кэш через `patchelf`;
 - записывает `runtime.env`;
 - ставит патченный `libEGL` rootfs через `termux-compat/install-egl-kopper.sh` и записывает
@@ -494,6 +504,13 @@ Noctalia 5.6.x работает в Termux нативно через glibc-заг
 - устанавливает launcher'ы `noctalia` и `mango-noctalia`;
 - устанавливает `noctalia-exec` и `noctalia-terminal`;
 - очищает чужие переменные IM/XKB и восстанавливает нативные пути XKB для дочерних процессов.
+
+Перед пересборкой приватного окружения установщик проверяет, что `mesa` даёт
+`$PREFIX/lib/dri/zink_dri.so`, `mesa-vulkan-icd-freedreno` даёт
+`$PREFIX/lib/libvulkan_freedreno.so`, а rootfs содержит `libEGL_mesa.so.0`. Затем он ставит и
+проверяет маркер патченного `libEGL` (`mango-egl-kopper`). Если Turnip в rootfs не поддерживает KGSL,
+а нативного glibc Turnip нет, установщик предупредит и предложит запустить
+`termux-compat/build-arch-turnip.sh`; иначе Noctalia может уйти в `llvmpipe`.
 
 `noctalia-exec` пересобирает чистое нативное окружение Termux, сохраняет сокеты Wayland/X11, D-Bus, XDG runtime, курсор и переопределения KGSL/Turnip, отбрасывает rootfs-пути EGL/Mesa и унаследованные `GTK_IM_MODULE`, `QT_IM_MODULE`, `SDL_IM_MODULE`, `GLFW_IM_MODULE`, `XMODIFIERS`, `INPUT_METHOD`, `XKB_*`, а также разрешает `TERMINAL` в установленный терминал.
 
@@ -591,7 +608,9 @@ vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverName'
 - X11-приложение открывается на внешнем `:0`: оно должно наследовать `DISPLAY=:1` от сессии Mango; пересоберите проект с включённым Xwayland.
 - Firefox WebGL: выполните `mango-integrate`, затем `termux-compat/install-firefox-webgl.sh` и перезапустите сессию.
 - Noctalia: при отсутствии rootfs используйте `--bootstrap-rootfs` или `--rootfs`; проверяйте через `--check`; для резервного бинарника нужен `patchelf`.
-- `FAIL: Termux loader missing` или `Termux glibc loader not found`: установите загрузчик командой `apt install glibc-runner` и повторите запуск установщика.
+- `FAIL: Termux loader missing` или `Termux glibc loader not found`: установите загрузчик командой `apt install glibc-repo && apt update && apt install glibc-runner` и повторите установщик. Если `glibc-runner` уже установлен, а ошибка остаётся, обновите репозиторий: установщик сначала проверяет `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, а затем копирует его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/`.
+- `rootfs Turnip has no KGSL support`: выполните `termux-compat/build-arch-turnip.sh` (сборка Turnip с поддержкой `/dev/kgsl-3d0`) или установите нативный glibc Turnip; иначе Noctalia может быть чёрной или использовать `llvmpipe`.
+- `rootfs Mesa EGL missing` или `graphics stack is incomplete`: установите Termux Mesa/Turnip командой `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno`, а Mesa в rootfs — командой `proot-distro login archlinuxarm -- pacman -S mesa`.
 - `fatal: could not locate library assets`: повторно запустите `./install-noctalia-termux.sh`; проверьте, что `$PREFIX/glibc/lib/assets` и `$PREFIX/glibc/share/noctalia/assets` указывают на `$ROOTFS/usr/share/noctalia/assets`. Для этого поиска Noctalia 5.6 игнорирует `NOCTALIA_ASSETS_DIR`.
 - Noctalia не запускается автоматически: установщик или `mango-integrate` должны оставить `exec=noctalia` в `mics.conf` и `source=./mics.conf` в `config.conf`; `--check` сообщает об отсутствующем подключении.
 - Биндинги `noctalia msg` не работают: по умолчанию они не устанавливаются. Добавьте их вручную при необходимости.

@@ -40,6 +40,7 @@ done
 ROOTFS="${rootfs_arg:-${NOCTALIA_ROOTFS:-$PREFIX/var/lib/proot-distro/containers/archlinuxarm/rootfs}}"
 ROOTFS="${ROOTFS%/}"
 TARGET="$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0"
+LINK="$ROOTFS/usr/lib/libEGL_mesa.so.0"
 BACKUP="$ROOTFS/root/libEGL_mesa.so.0.0.0.orig"
 
 log() { printf 'install-egl-kopper: %s\n' "$*"; }
@@ -54,10 +55,15 @@ if ((!force)) && [[ -f "$TARGET" ]] && grep -aq "$MARKER" "$TARGET"; then
 fi
 
 if [[ -f "$TARGET" && ! -f "$BACKUP" ]]; then
+  mkdir -p "$ROOTFS/root"
   cp -f "$TARGET" "$BACKUP"
   log "backed up original libEGL to $BACKUP"
 fi
 
 install -m 0755 "$PREBUILT" "$TARGET"
 grep -aq "$MARKER" "$TARGET" || die "installed libEGL does not contain the expected marker"
+if [[ ! -e "$LINK" ]]; then
+  ln -sfn "${TARGET##*/}" "$LINK"
+  log "created symlink: $LINK -> ${TARGET##*/}"
+fi
 log "installed patched libEGL: $TARGET"
