@@ -221,12 +221,11 @@ Noctalia дополнительно требует кастомный wlroots-te
    ```bash
    git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
    cd ~/wlroots-termux
-   meson setup build --prefix="$PREFIX" \
-     -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
-     -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
-   ninja -C build
-   ninja -C build install
+   ./build-termux.sh
    ```
+
+   Скрипт настраивает, собирает и устанавливает wlroots, а также обходит Android
+   `EACCES` на `/data/data/com.termux/files/lib`.
 
    Если репозиторий уже есть, пропустите `git clone` и начните с `cd ~/wlroots-termux`.
 
@@ -455,11 +454,11 @@ Noctalia опциональна. MangoWM ставится и работает о
 ```bash
 git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
 cd ~/wlroots-termux
-meson setup build --prefix="$PREFIX" \
-  -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
-  -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
-ninja -C build && ninja -C build install
+./build-termux.sh
 ```
+
+`build-termux.sh` выполняет `meson setup`, `ninja` и `ninja install`; он временно обходит
+проблему прав Android на `/data/data/com.termux/files/lib`.
 
 Форк поднимает `WLR_SWAPCHAIN_CAP` с 4 до 8, немедленно освобождает X11-буферы при отсутствии DRI3,
 ограничивает `wl_shm` 8-битными форматами и расширяет диапазон дисплеев Xwayland. Для одного
