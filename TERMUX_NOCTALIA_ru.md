@@ -158,11 +158,22 @@ glibc. Кроме того, он копирует патченный prebuilt в
 загружает непатченный `libEGL_mesa` из rootfs или стока (это и вызывает
 `fatal: eglInitialize failed`).
 
+Установщик также копирует glibc `libvulkan_freedreno.so`/`libvulkan_lvp.so` в `rootfs-libs`,
+создаёт приватные манифесты
+`$PREFIX/libexec/mango-termux/vulkan/icd.d/freedreno_icd.aarch64.json` и
+`lvp_icd.aarch64.json` и задаёт `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` на приватный Freedreno.
+Он никогда не указывает на `$PREFIX/share/vulkan/icd.d`: Bionic-манифесты Termux не загружаются
+glibc Mesa/Zink. `LIBGL_DRIVERS_PATH`/`GBM_BACKENDS_PATH` также указывают на
+`rootfs-libs/dri`/`rootfs-libs/gbm`, поэтому `zink_dri.so` — glibc-копия.
+
 Если нативного glibc Turnip нет, используется Mesa из rootfs; Turnip в rootfs должен быть собран с
-поддержкой KGSL (`termux-compat/build-arch-turnip.sh`). Если Turnip ICD нет вообще, враппер выбирает
-`lvp_icd` и ставит `LIBGL_ALWAYS_SOFTWARE=1`/`MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` с предупреждением,
-чтобы Noctalia запускалась. При ошибке инициализации EGL враппер печатает пути EGL/Vulkan, наличие
-маркера `mango-egl-kopper`, манифест и команды починки.
+поддержкой KGSL (`termux-compat/build-arch-turnip.sh`). Установщик best-effort ставит
+`vulkan-swrast` в rootfs для glibc `lvp_icd` (`NOCTALIA_SKIP_ROOTFS_PACKAGES=1` отключает).
+Если Turnip ICD нет, враппер выбирает приватный `lvp_icd` и ставит
+`LIBGL_ALWAYS_SOFTWARE=1`/`MESA_LOADER_DRIVER_OVERRIDE=llvmpipe` с предупреждением, чтобы Noctalia
+запускалась. При ошибке инициализации EGL враппер печатает пути EGL/Vulkan, наличие маркера
+`mango-egl-kopper`, ICD JSON/целевой `.so` и команды починки. `NOCTALIA_EGL_DEBUG=1` включает
+EGL debug.
 
 Prebuilt-`libEGL` линкуется с точным именем `libgallium-*` из rootfs; если обновление Mesa меняет
 soname, установщик сообщает о несовпадении версии. Пересоберите prebuilt или закрепите
@@ -171,13 +182,15 @@ soname, установщик сообщает о несовпадении вер
 Проверка:
 
 ```bash
-grep -E 'MESA_VK_WSI_DEBUG|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER' \
+grep -E 'MESA_VK_WSI_DEBUG|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER|VK_ICD_FILENAMES|NOCTALIA_VULKAN|LIBGL_DRIVERS_PATH|GBM_BACKENDS_PATH' \
   "$PREFIX/libexec/mango-termux/runtime.env"
 grep -aq mango-egl-kopper \
-  "$NOCTALIA_ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" && echo "patched libEGL: yes"
+  "$PREFIX/libexec/mango-termux/rootfs-libs/libEGL_mesa.so.0" && echo "patched private libEGL: yes"
+ls -l "$PREFIX/libexec/mango-termux/vulkan/icd.d/"
+cat "$PREFIX/libexec/mango-termux/vulkan/icd.d/freedreno_icd.aarch64.json"
 ```
 
-`runtime.env` содержит `NOCTALIA_ROOTFS`, `NOCTALIA_LOADER`, `NOCTALIA_RPATH`, `NOCTALIA_NATIVE_BIN`, `NOCTALIA_ASSETS_DIR`, `NOCTALIA_EGL_DIR`, `NOCTALIA_LIBGL_DRIVERS`, `NOCTALIA_GBM_BACKENDS` и `NOCTALIA_HAS_QT`.
+`runtime.env` содержит `NOCTALIA_ROOTFS`, `NOCTALIA_LOADER`, `NOCTALIA_RPATH`, `NOCTALIA_NATIVE_BIN`, `NOCTALIA_ASSETS_DIR`, `NOCTALIA_EGL_LIB`, `NOCTALIA_EGL_MANIFEST`, `NOCTALIA_EGL_DIR`, `NOCTALIA_LIBGL_DRIVERS`, `NOCTALIA_GBM_BACKENDS`, `NOCTALIA_VULKAN_DIR`, `NOCTALIA_VULKAN_FREEDRENO`, `NOCTALIA_VULKAN_LVP` и `NOCTALIA_HAS_QT`.
 
 ```bash
 cat "$PREFIX/libexec/mango-termux/runtime.env"
@@ -222,7 +235,7 @@ command -v foot kitty ghostty firefox fish
 
 ## 8. Проверка
 
-- `./install-noctalia-termux.sh --check` печатает строки `OK:` и `FAIL:` и проверяет системный загрузчик Termux (и приватную копию, если она есть), Mesa Zink, рабочий Vulkan ICD, EGL в rootfs, маркер патченного `libEGL`, приватный патченный `libEGL`/EGL-манифест, `libstdc++` в rootfs, приватные ссылки, ссылки на ресурсы, манифест EGL, Vulkan ICD при наличии, `libxml2.so.2`, лаунчеры и их побайтовую идентичность, `noctalia-exec`, нативный `XDG_DATA_DIRS`, `runtime.env`, подключение автозапуска `mics.conf` и `mango-integrate --check`.
+- `./install-noctalia-termux.sh --check` печатает строки `OK:` и `FAIL:` и проверяет системный загрузчик Termux (и приватную копию, если она есть), Mesa Zink, рабочий Vulkan ICD, приватные glibc Vulkan ICD-манифесты (`freedreno`/`lvp`), EGL в rootfs, маркер патченного `libEGL`, приватный патченный `libEGL`/EGL-манифест, `libstdc++` в rootfs, приватные ссылки, ссылки на ресурсы, манифест EGL, Vulkan ICD при наличии, `libxml2.so.2`, лаунчеры и их побайтовую идентичность, `noctalia-exec`, нативный `XDG_DATA_DIRS`, `runtime.env`, подключение автозапуска `mics.conf` и `mango-integrate --check`.
 - Отсутствие `libdisplay-info.so.2` или `libvulkan_freedreno.so` в rootfs выводится как необязательное предупреждение, а не ошибка: Noctalia использует EGL, а `noctalia-exec` передаёт дочерним процессам нативный Vulkan.
 - `mango-integrate --check` только читает файлы и завершается с ненулевым кодом при отсутствии обёрток или патченных записей. Отдельная проверка `./install-noctalia-termux.sh --check` сообщает об отсутствии `patchelf` как `FAIL: patchelf not found (patched fallback unavailable)`; прямой режим работает и без него.
 - `"$PREFIX/bin/noctalia" --version` печатает установленную версию без запущенной сессии, а `pgrep -af` должен показывать один нативный процесс `noctalia` или `noctalia-native` и не показывать `proot`.
@@ -248,7 +261,7 @@ grep -n '^env=TERMINAL,noctalia-terminal$' "$HOME/.config/mango/env.conf"
 
 ## 9. Устранение неполадок
 
-- `fatal: eglInitialize failed` или `eglGetDisplay failed`: враппер печатает приватный libEGL, EGL-манифест, Vulkan ICD и команды починки. Проверьте, что `NOCTALIA_EGL_LIB` содержит `mango-egl-kopper`, и повторите `./install-noctalia-termux.sh --force --no-integrate`. Без Turnip ICD враппер использует `lvp_icd` с программным fallback.
+- `fatal: eglInitialize failed` или `eglGetDisplay failed`: враппер печатает приватный libEGL, EGL-манифест, ICD JSON/целевой `.so` и команды починки. Проверьте, что `NOCTALIA_EGL_LIB` содержит `mango-egl-kopper`, и повторите `./install-noctalia-termux.sh --force --no-integrate`. Если `VK_ICD_FILENAMES` указывает под `$PREFIX/share/vulkan/icd.d`, это Bionic-манифест; враппер отвергает его и берёт приватный glibc ICD. Без Turnip ICD враппер использует приватный `lvp_icd` с программным fallback.
 - `FAIL: no usable Noctalia rootfs found` означает, что ни одно дерево не прошло проверку: укажите `--rootfs`, задайте `NOCTALIA_ROOTFS` или разрешите автоматический bootstrap.
 - `FAIL: rootfs is not usable` и `FAIL: NOCTALIA_ROOTFS is not usable` означают отсутствие обязательного файла rootfs.
 - `FAIL: Termux loader missing` или `Termux glibc loader not found` означают отсутствие системного загрузчика; установите его командой `apt install glibc-repo && apt update && apt install glibc-runner` и повторите установщик. Если `glibc-runner` уже установлен, обновите репозиторий: старый установщик проверял приватную копию до её создания; текущий сначала проверяет `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, а затем копирует его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/`.

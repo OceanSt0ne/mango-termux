@@ -416,8 +416,14 @@ Noctalia becomes black or transparent.
   `$PREFIX/libexec/mango-termux/rootfs-libs/libEGL_mesa.so.0` and points
   `NOCTALIA_EGL_MANIFEST`/`__EGL_VENDOR_LIBRARY_FILENAMES` at the private manifest, so the glibc
   process never loads an unpatched rootfs or stock `libEGL_mesa`.
-- If no Turnip ICD is present, the wrapper selects `lvp_icd` with `LIBGL_ALWAYS_SOFTWARE=1` and a
-  warning. On an EGL failure it prints the private libEGL, manifest, Vulkan ICD, and repair commands.
+- It copies the glibc `libvulkan_freedreno.so`/`libvulkan_lvp.so` into `rootfs-libs` and writes
+  private `vulkan/icd.d` manifests. `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` point there, never to
+  `$PREFIX/share/vulkan/icd.d` (Bionic); `LIBGL_DRIVERS_PATH`/`GBM_BACKENDS_PATH` point to the
+  private `rootfs-libs/dri`/`rootfs-libs/gbm`.
+- If no Turnip ICD is present, the wrapper selects the private `lvp_icd` with
+  `LIBGL_ALWAYS_SOFTWARE=1` and a warning. The installer best-effort installs `vulkan-swrast` in the
+  rootfs (`NOCTALIA_SKIP_ROOTFS_PACKAGES=1` skips it). On an EGL failure it prints the private libEGL,
+  manifest, ICD JSON/target `.so`, and repair commands; `NOCTALIA_EGL_DEBUG=1` adds Mesa EGL debug.
 - Kopper's native Vulkan WSI path crashes on KGSL Turnip (`SIGBUS` in
   `vkCreateWaylandSurfaceKHR`/`vkCreateSwapchainKHR`). `MESA_VK_WSI_DEBUG=sw` selects Mesa's software
   WSI *presentation* path: rendering stays on Zink/Turnip on the GPU, and only the final image is
@@ -626,9 +632,11 @@ Common issues:
   Mesa in the rootfs with `proot-distro login archlinuxarm -- pacman -S mesa`.
 - `fatal: could not locate library assets`: rerun `./install-noctalia-termux.sh`; verify that `$PREFIX/glibc/lib/assets` and `$PREFIX/glibc/share/noctalia/assets` point to `$ROOTFS/usr/share/noctalia/assets`. Noctalia 5.6 ignores `NOCTALIA_ASSETS_DIR` for this lookup.
 - `fatal: eglInitialize failed` or `eglGetDisplay failed`: the wrapper prints the private libEGL,
-  EGL manifest, Vulkan ICD, and repair commands. Verify that `NOCTALIA_EGL_LIB` contains
-  `mango-egl-kopper`, then rerun `./install-noctalia-termux.sh --force --no-integrate`. Without a
-  Turnip ICD the wrapper uses `lvp_icd` with a software fallback warning.
+  EGL manifest, Vulkan ICD JSON/target `.so`, and repair commands. Verify that `NOCTALIA_EGL_LIB`
+  contains `mango-egl-kopper`, then rerun `./install-noctalia-termux.sh --force --no-integrate`.
+  If `VK_ICD_FILENAMES` points under `$PREFIX/share/vulkan/icd.d`, it is a Bionic manifest; the
+  wrapper rejects it and falls back to the private glibc ICD. Without a Turnip ICD the wrapper uses
+  the private `lvp_icd` with a software fallback warning.
 - `noctalia` prints nothing and exits or hangs: Noctalia logs to `$HOME/.cache/noctalia/noctalia.log`.
   Run `noctalia --diagnose` and check the log. The wrapper prints an error plus the log tail on a
   non-zero exit; "another instance is already running" means use `noctalia msg ...` or restart the
