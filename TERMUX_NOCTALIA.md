@@ -22,6 +22,10 @@ Project: [README.md](README.md) | [README_ru.md](README_ru.md)
 Noctalia 5.6.x is an ordinary Wayland client of the nested MangoWM compositor inside Termux:X11.
 It does not start a second compositor.
 
+Noctalia is optional. MangoWM is installed and runs independently (see
+[README.md](README.md)); MangoWM alone does not need this guide, the custom
+`wlroots-termux` fork, or the patched `libEGL`. Install Noctalia only if you want the shell.
+
 - Noctalia runs natively: the launcher `exec`s the rootfs ELF under the Termux glibc loader, so no
   `proot` or `proot-distro` process exists at runtime and no rootfs process runs Noctalia.
 - The Arch Linux ARM rootfs is only a source of the binary, libraries, and assets. `proot-distro` is used
@@ -35,6 +39,18 @@ It does not start a second compositor.
 
 - A working Termux and MangoWM session on Termux:X11 with the Adreno Mesa stack from this project.
   `proot-distro` and network access are needed only for rootfs bootstrap and package updates.
+- The custom [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) fork (wlroots 0.20.2).
+  It adds a larger X11 swapchain (`WLR_SWAPCHAIN_CAP` 4 → 8), immediate buffer release when DRI3 is
+  unavailable, 8-bit `wl_shm`, and a wider Xwayland display range. Stock Termux `wlroots` is enough
+  for MangoWM alone, but Noctalia can starve or lose output buffers without these patches. Roll back
+  with `apt install --reinstall wlroots` when you stop using Noctalia.
+- The patched Mesa `libEGL` from `termux-compat/install-egl-kopper.sh` (binary
+  `termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt`, source patch
+  `termux-compat/patches/mesa-wayland-kopper-zink.patch`). The installer runs the helper
+  automatically; it installs into the Arch rootfs and keeps a backup at
+  `$ROOTFS/root/libEGL_mesa.so.0.0.0.orig`.
+- `MESA_VK_WSI_DEBUG=sw` in `$PREFIX/libexec/mango-termux/runtime.env`, plus
+  `MANGO_NO_DMABUF=0` and `WLR_SHM_8BIT_ONLY=1` exported by `run-mango.sh` (see section 5.1).
 - A usable rootfs containing `usr/bin/noctalia`, `lib/ld-linux-aarch64.so.1`,
   `usr/lib/libstdc++.so.6`, and `usr/share/noctalia/assets`; all four are required.
 - The Termux glibc loader at `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, provided by `glibc-runner`.
@@ -48,6 +64,37 @@ It does not start a second compositor.
   `dbus-run-session` exists, a normal launch re-execs under a native Termux session bus.
 
 ## 3. Installation
+
+Noctalia is installed on top of an already working MangoWM session. Do not start with Noctalia:
+first make sure that `mango-termux` opens a usable desktop on its own.
+
+### 3.1 Install MangoWM first
+
+```bash
+cd ~/mango-termux
+./build-termux.sh     # base compositor; stock Termux wlroots is enough for this step
+mango-termux          # verify that the session starts and the bar/desktop appears
+```
+
+`build-termux.sh` may install a Noctalia launcher when it finds a usable rootfs, but that does not
+replace the custom wlroots and patched `libEGL` steps below.
+
+### 3.2 Install the custom wlroots-termux
+
+```bash
+git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
+cd ~/wlroots-termux
+meson setup build --prefix="$PREFIX" \
+  -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
+  -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
+ninja -C build && ninja -C build install
+```
+
+The exact dependency list and troubleshooting are in the
+[wlroots-termux README](https://github.com/OceanSt0ne/wlroots-termux#readme). This installs over the
+stock Termux `wlroots` package files; `apt install --reinstall wlroots` restores the stock package.
+
+### 3.3 Install Noctalia
 
 Discovery happens once, at install time: `--rootfs PATH`, `NOCTALIA_ROOTFS`,
 `$PREFIX/var/lib/proot-distro/installed-rootfs/*`, then `$PREFIX/var/lib/proot-distro/containers/*/rootfs`.
@@ -128,6 +175,37 @@ variables, and XKB overrides before restoring native values.
   and does not link `libQt6`, so `QML2_IMPORT_PATH`, `QT_PLUGIN_PATH`, and `QML_DISK_CACHE_PATH` stay
   unset. The launcher keeps conditional Qt/QML exports only when an older or alternative Qt build is
   detected at install time.
+
+### 5.1 Graphics stack (Adreno / KGSL / Turnip / Zink)
+
+On this Android device `/dev/dri/renderD128` is not accessible, so Mesa's Wayland EGL cannot
+initialize the DRM path. Stock Mesa then falls back to `swrast`, which presents through `wl_shm` and
+never shows the image rendered by Zink — the Noctalia layer comes out black or transparent.
+
+- `termux-compat/install-egl-kopper.sh` installs the patched `libEGL` into the Arch rootfs at
+  `$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0` (the original is saved at
+  `$ROOTFS/root/libEGL_mesa.so.0.0.0.orig`). The patch keeps `driver_name="zink"` and enables
+  kopper in the Wayland swrast fallback, so Zink's image is presented through Vulkan WSI instead of
+  the swrast `wl_shm` copy.
+- Kopper's native Vulkan WSI path crashes on KGSL Turnip (`SIGBUS` inside
+  `vkCreateWaylandSurfaceKHR`/`vkCreateSwapchainKHR`). `MESA_VK_WSI_DEBUG=sw` selects Mesa's
+  software WSI *presentation* path: rendering still runs on Zink/Turnip on the Adreno GPU, and only
+  the final image is copied to a `wl_shm` buffer. It does not enable `llvmpipe`/`softpipe`.
+- `runtime.env` therefore contains `MESA_LOADER_DRIVER_OVERRIDE=zink`, `GALLIUM_DRIVER=zink`,
+  `TU_DEBUG=noconform,sysmem`, `LIBGL_ALWAYS_SOFTWARE=0`, and `MESA_VK_WSI_DEBUG=sw`. The compositor
+  itself uses the native bionic KGSL stack and is not affected by these variables.
+- `run-mango.sh` exports `MANGO_NO_DMABUF=0` (boolean: `0/false/no/off` keeps
+  `zwp_linux_dmabuf_v1`, any truthy value disables it) and `WLR_SHM_8BIT_ONLY=1` (restricts `wl_shm`
+  to 8-bit `ARGB8888`/`XRGB8888`, so Mesa picks an 8-bit config instead of a 10-bit one).
+
+Check the active values:
+
+```bash
+grep -E 'MESA_VK_WSI_DEBUG|MESA_LOADER_DRIVER_OVERRIDE|GALLIUM_DRIVER' \
+  "$PREFIX/libexec/mango-termux/runtime.env"
+grep -aq mango-egl-kopper \
+  "$NOCTALIA_ROOTFS/usr/lib/libEGL_mesa.so.0.0.0" && echo "patched libEGL: yes"
+```
 
 `runtime.env` records `NOCTALIA_ROOTFS`, `NOCTALIA_LOADER`, `NOCTALIA_RPATH`, `NOCTALIA_NATIVE_BIN`,
 `NOCTALIA_ASSETS_DIR`, `NOCTALIA_EGL_DIR`, `NOCTALIA_LIBGL_DRIVERS`, `NOCTALIA_GBM_BACKENDS`, and `NOCTALIA_HAS_QT`.
@@ -215,6 +293,14 @@ command -v foot kitty ghostty firefox fish
   `pgrep -af` should show one native process, `noctalia` or `noctalia-native`, and no `proot` process.
 - In Termux:X11, the Noctalia bar or panel appears and `noctalia msg panel-toggle launcher` toggles the
   launcher. If it does not, verify the process inherited `MANGO_INSTANCE_SIGNATURE`.
+- The compositor log shows the hardware renderer, for example
+  `renderer="zink Vulkan 1.4(Turnip Adreno (TM) 735 (MESA_TURNIP))"`. There must be no `llvmpipe`.
+  The log is `$PREFIX/tmp/mango-session.log`; `$PREFIX/tmp` is volatile and may be cleared when
+  Android sleeps.
+- `Waiting for Termux:X11 to resize to full screen ...` is printed by `run-mango.sh` while it waits
+  for the Android app to finish resizing the X11 output. It is normal for a few seconds. If it never
+  finishes, open the Termux:X11 app, make sure it is in full-screen mode, and run
+  `mango-termux --restart`.
 
 ```bash
 ./install-noctalia-termux.sh --check
@@ -222,6 +308,8 @@ mango-integrate --check
 "$PREFIX/bin/noctalia" --version
 pgrep -af '/usr/bin/noctalia|libexec/mango-termux/noctalia-native'
 ls -l "$PREFIX/glibc/lib/assets" "$PREFIX/glibc/share/noctalia/assets"
+grep -a 'zink Vulkan' "$PREFIX/tmp/mango-session.log" | tail -1
+grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
 ```
 
 ## 9. Troubleshooting
@@ -247,15 +335,25 @@ ls -l "$PREFIX/glibc/lib/assets" "$PREFIX/glibc/share/noctalia/assets"
 - `--check` warnings for `libdisplay-info.so.2` or `libvulkan_freedreno.so` are non-fatal: Noctalia uses
   EGL, and `noctalia-exec` supplies native Vulkan to children. The installer uses globs for Mesa, LLVM,
   and ICU libraries, so rootfs package updates do not require editing it.
-- A 4K Noctalia wallpaper (`3840x2160`) can consume all four compositor swapchain slots at startup,
-  especially with an animated wallpaper or continuous damage, and MangoWM logs
-  `No free output buffer slot`. The compositor now skips frames and waits for the X11 Present event
-  instead of looping, but you should still keep the wallpaper lightweight:
+- Noctalia is black or transparent: verify that the custom `wlroots-termux` is installed, that
+  `termux-compat/install-egl-kopper.sh` installed the patched `libEGL` (the binary must contain the
+  `mango-egl-kopper` marker), and that `runtime.env` contains `MESA_VK_WSI_DEBUG=sw`. Then run
+  `mango-termux --restart`. A `swrast`/`llvmpipe` renderer in `$PREFIX/tmp/mango-session.log` means
+  the patched EGL or the Zink environment was not applied.
+- A 4K Noctalia wallpaper (`3840x2160`) can starve the output swapchain, especially with an animated
+  wallpaper or continuous damage. The custom `wlroots-termux` raises `WLR_SWAPCHAIN_CAP` from 4 to 8
+  and recycles stuck slots, so `No free output buffer slot` should not appear. If it does, verify
+  that the custom wlroots is installed and keep the wallpaper lightweight:
   - use a static (non-animated) wallpaper scaled to the output resolution;
   - keep `blur=1 blur_optimized=1 blur_params_num_passes <= 2` in `$HOME/.config/mango/config.conf`;
   - avoid Noctalia animations and live wallpapers on 4K;
   - after changing the wallpaper, run `mango-termux --restart` so MangoWM recreates the output
     swapchain at the correct size.
+- Roll back the Noctalia graphics changes: `apt install --reinstall wlroots` restores the stock
+  Termux wlroots. To restore the original rootfs `libEGL`, copy
+  `$ROOTFS/root/libEGL_mesa.so.0.0.0.orig` back to
+  `$ROOTFS/usr/lib/libEGL_mesa.so.0.0.0`. Do this only if you are removing Noctalia; MangoWM alone
+  needs neither change.
 - `noctalia: another instance is already running` means the instance lock is held: use `noctalia msg ...`
   or restart the session; `mango-ipc` and `msg` are not blocked by it.
 - `noctalia-terminal: no supported terminal found in $PREFIX/bin` means no `foot`, `kitty`, or `ghostty`
@@ -286,6 +384,10 @@ tr '\0' '\n' < "/proc/$pid/environ" | grep -E 'MANGO_INSTANCE_SIGNATURE|XKB_CONF
   starts a fresh native session and clears leftover Noctalia.
 - Reset config and state by moving `$HOME/.config/noctalia` and `$HOME/.local/state/noctalia` to `.bak`
   paths, then restart; keep `$HOME/Walls` unless it is explicitly meant to be removed.
+- Remove Noctalia and its graphics overrides: delete `$HOME/.config/mango/mics.conf` (or remove the
+  `source=./mics.conf` line from `config.conf`), run `apt install --reinstall wlroots`, optionally
+  restore the rootfs `libEGL` from `$ROOTFS/root/libEGL_mesa.so.0.0.0.orig`, and run
+  `mango-termux --restart`. MangoWM keeps working without Noctalia.
 
 ```bash
 proot-distro login archlinuxarm -- pacman -Syu --noconfirm
