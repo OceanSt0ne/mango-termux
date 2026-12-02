@@ -88,11 +88,11 @@ replace the custom wlroots and patched `libEGL` steps below.
 ```bash
 git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
 cd ~/wlroots-termux
-meson setup build --prefix="$PREFIX" \
-  -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
-  -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
-ninja -C build && ninja -C build install
+./build-termux.sh
 ```
+
+`build-termux.sh` configures, builds, and installs the fork and temporarily handles the Android
+`EACCES` on `/data/data/com.termux/files/lib`.
 
 The exact dependency list and troubleshooting are in the
 [wlroots-termux README](https://github.com/OceanSt0ne/wlroots-termux#readme). This installs over the

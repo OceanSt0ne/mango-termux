@@ -221,12 +221,11 @@ additionally needs the custom wlroots-termux and the patched `libEGL`.
    ```bash
    git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
    cd ~/wlroots-termux
-   meson setup build --prefix="$PREFIX" \
-     -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
-     -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
-   ninja -C build
-   ninja -C build install
+   ./build-termux.sh
    ```
+
+   The script configures, builds, and installs wlroots, and works around the Android
+   `EACCES` on `/data/data/com.termux/files/lib`.
 
    If the repository already exists, skip `git clone` and start with `cd ~/wlroots-termux`.
 
@@ -452,11 +451,11 @@ Install MangoWM first and verify that `mango-termux` opens a desktop. Then insta
 ```bash
 git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
 cd ~/wlroots-termux
-meson setup build --prefix="$PREFIX" \
-  -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
-  -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
-ninja -C build && ninja -C build install
+./build-termux.sh
 ```
+
+`build-termux.sh` runs `meson setup`, `ninja`, and `ninja install`; it temporarily handles the
+Android permission issue on `/data/data/com.termux/files/lib`.
 
 The fork raises `WLR_SWAPCHAIN_CAP` from 4 to 8, releases X11 buffers immediately when DRI3 is
 unavailable, restricts `wl_shm` to 8-bit formats, and widens the Xwayland display range. Stock

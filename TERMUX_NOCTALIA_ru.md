@@ -65,11 +65,11 @@ rootfs, но это не заменяет установку кастомног�
 ```bash
 git clone https://github.com/OceanSt0ne/wlroots-termux.git ~/wlroots-termux
 cd ~/wlroots-termux
-meson setup build --prefix="$PREFIX" \
-  -Dexamples=false -Dxwayland=enabled -Dsession=disabled \
-  -Dbackends=x11,termuxgui -Drenderers=gles2,vulkan -Dwerror=false
-ninja -C build && ninja -C build install
+./build-termux.sh
 ```
+
+`build-termux.sh` настраивает, собирает и устанавливает форк, а также временно обходит
+Android `EACCES` на `/data/data/com.termux/files/lib`.
 
 Точный список зависимостей и устранение неполадок — в
 [README wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux#readme).
