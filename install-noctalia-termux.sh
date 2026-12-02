@@ -28,9 +28,9 @@ Options:
   --force             Rebuild the private runtime and replace both launchers
   --check             Read-only validation; no files are created or changed
   --no-integrate      Do not run mango-integrate
-  --bootstrap-rootfs  Install archlinuxarm and Noctalia with proot-distro when
-                      no usable rootfs exists (requires network). This is the
-                      default when no rootfs is found.
+  --bootstrap-rootfs  Install the menci/archlinuxarm image and Noctalia with
+                      proot-distro when no usable rootfs exists (requires
+                      network). This is the default when no rootfs is found.
   --no-bootstrap      Fail instead of bootstrapping when no rootfs is found
   --quiet             Suppress normal output
   -h, --help          Show this help
@@ -300,9 +300,11 @@ bootstrap_rootfs() {
   if ((installed)); then
     info "archlinuxarm rootfs already exists; repairing Noctalia package..."
   else
-    info "Installing archlinuxarm with proot-distro..."
-    proot-distro install archlinuxarm ||
-      die "proot-distro install archlinuxarm failed"
+    # proot-distro derives the container name from the image reference:
+    # menci/archlinuxarm -> archlinuxarm, so the login below still works.
+    info "Installing the menci/archlinuxarm image with proot-distro..."
+    proot-distro install menci/archlinuxarm ||
+      die "proot-distro install menci/archlinuxarm failed"
   fi
   info "Installing Noctalia in archlinuxarm..."
   proot-distro login archlinuxarm -- \
