@@ -149,6 +149,7 @@ void arrange_layers(Monitor *m) {
 	if (!wlr_box_equal(&usable_area, &m->w)) {
 		m->w = usable_area;
 		arrange(m, false, false);
+		clamp_xwayland_floating_to_usable(m);
 	}
 
 	/* Arrange non-exlusive surfaces from top->bottom */
