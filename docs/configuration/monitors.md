@@ -300,6 +300,17 @@ blur:
 window_rule=force_fake_maximize:1,app_id:codium
 ```
 
+Frameless CSD windows from Electron/Chromium apps (Artcraft, WordCraft, ...)
+that set `_NET_WM_STATE_FULLSCREEN` at startup are resized by the compositor: a
+late `ConfigureRequest` cannot shrink a fullscreen window back to a small size,
+and a window that claims fullscreen without actually covering the monitor stays
+below the top bar.
+
+`xwayland_ignore_scale=1` keeps X11 buffers at 1:1 physical pixels: sharp, but a
+960 px window stays 960 physical pixels and therefore looks smaller relative to
+a scaled Wayland UI. Set it to `0` (the default) to scale X11 windows with
+`monitor->scale` instead.
+
 ---
 
 ## Virtual Monitors
