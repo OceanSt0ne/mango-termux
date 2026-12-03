@@ -337,6 +337,13 @@ monitor_rule=name:X11-.*,width:2712,height:1220,refresh:60,x:0,y:0,scale:1,custo
 Then reload with `Super+R` or restart the session with `mango-termux --restart`. `custom:1` asks for
 a custom mode and is not supported by every output; if the screen goes black, set `custom:0`.
 
+X11 applications with their own decorations (frameless CSD), including Electron/Chromium apps such
+as Artcraft/WordCraft, are kept inside the usable area below the top bar. A fullscreen window cannot
+be shrunk by a late `ConfigureRequest`, and a window that only claims fullscreen without covering
+the monitor is not promoted above the bar. With `xwayland_ignore_scale=1` X11 buffers render 1:1 in
+physical pixels (sharp, but a 960 px window stays 960 physical pixels);
+`xwayland_ignore_scale=0` (the default) scales X11 windows with the monitor instead.
+
 Reload the shipped default with `Super+R`. User configs may remap it. The mobile 2K profile enables window blur and floating-window shadows, but keeps full-screen layer blur and layer shadows disabled:
 
 ```ini

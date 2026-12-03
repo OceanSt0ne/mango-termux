@@ -588,9 +588,19 @@ void client_update_xwayland_dest_size(Client *c) {
 		w = (int32_t)roundf(buf->width / scale);
 		h = (int32_t)roundf(buf->height / scale);
 	} else {
+		/* Prefer the animated box, but fall back to the assigned geometry
+		 * when the surface commits before the first resize() populated it.
+		 * Otherwise dest_size is never set and the X11 buffer is drawn at
+		 * native physical size in the top-left corner. */
 		struct wlr_box cur = c->animation.current;
+		if (cur.width <= 0 || cur.height <= 0)
+			cur = c->geom;
 		w = cur.width - 2 * (int32_t)c->bw;
 		h = cur.height - 2 * (int32_t)c->bw;
+		if (w <= 0 || h <= 0) {
+			w = (int32_t)roundf(buf->width / scale);
+			h = (int32_t)roundf(buf->height / scale);
+		}
 	}
 	if (w > 0 && h > 0) {
 		wlr_scene_buffer_set_dest_size(c->xwl_root_buffer, w, h);
@@ -4462,6 +4472,7 @@ void client_add_jump_label_node(Client *c) {
 // belong to the special layers
 uint32_t client_target_layer(Client *c) {
 	bool special_overlay = (c->tags & TAG0_MASK);
+	bool fullscreen = c->isfullscreen;
 
 #ifdef XWAYLAND
 	if (client_is_unmanaged(c)) {
@@ -4470,6 +4481,19 @@ uint32_t client_target_layer(Client *c) {
 				   : (c->surface.xwayland->fullscreen ? LyrFullscreen
 													  : LyrFloat);
 	}
+
+	/*
+	 * Keep the top bar above a managed X11 window that claims fullscreen but
+	 * does not actually fill the monitor (e.g. its size hints or a late
+	 * ConfigureRequest kept it small). A genuinely fullscreen window still
+	 * covers the bar.
+	 */
+	if (fullscreen && client_is_x11(c) && c->mon && c->geom.width > 0 &&
+		c->geom.height > 0 && c->mon->m.width > 0 && c->mon->m.height > 0 &&
+		(c->geom.width < c->mon->m.width ||
+		 c->geom.height < c->mon->m.height)) {
+		fullscreen = false;
+	}
 #endif
 
 	if (c->isoverlay)
@@ -4477,28 +4501,28 @@ uint32_t client_target_layer(Client *c) {
 
 	if (config.float_full_to_top) {
 		if (special_overlay)
-			return c->isfloating || c->isfullscreen ? LyrTop
-				   : c->ismaximizescreen			? LyrSpecialMaximize
-													: LyrSpecialTile;
+			return c->isfloating || fullscreen ? LyrTop
+				   : c->ismaximizescreen		? LyrSpecialMaximize
+												: LyrSpecialTile;
 
 		if (is_special_active(c->mon))
-			return c->isfullscreen		 ? LyrFullscreen
+			return fullscreen			 ? LyrFullscreen
 				   : c->isfloating		 ? LyrFloat
 				   : c->ismaximizescreen ? LyrMaximize
 										 : LyrTile;
 
-		return c->isfloating || c->isfullscreen ? LyrTop
-			   : c->ismaximizescreen			? LyrMaximize
-												: LyrTile;
+		return c->isfloating || fullscreen ? LyrTop
+			   : c->ismaximizescreen		? LyrMaximize
+											: LyrTile;
 	}
 
 	if (special_overlay)
-		return c->isfullscreen		 ? LyrSpecialFullscreen
+		return fullscreen			 ? LyrSpecialFullscreen
 			   : c->isfloating		 ? LyrSpecialFloat
 			   : c->ismaximizescreen ? LyrSpecialMaximize
 									 : LyrSpecialTile;
 
-	return c->isfullscreen		 ? LyrFullscreen
+	return fullscreen			 ? LyrFullscreen
 		   : c->isfloating		 ? LyrFloat
 		   : c->ismaximizescreen ? LyrMaximize
 								 : LyrTile;
@@ -5058,7 +5082,16 @@ void handle_xwayland_surface_request_configure(struct wl_listener *listener,
 	 */
 	c->xwl_req_valid = false;
 
-	if (c->isfloating && c != server.grab_client) {
+	/*
+	 * A fullscreen or maximize-screen window is sized by the compositor, not
+	 * by the client. Artcraft/Chromium frameless windows request fullscreen
+	 * and then send a ConfigureRequest back to their original small size;
+	 * honoring it would shrink the window while it stays in the fullscreen
+	 * layer above the top bar. Answer such requests with the compositor box
+	 * instead.
+	 */
+	if (c->isfloating && !c->isfullscreen && !c->ismaximizescreen &&
+		c != server.grab_client) {
 		new_geo.x = new_geo.x - c->bw;
 		new_geo.y = new_geo.y - c->bw;
 		new_geo.width = new_geo.width + c->bw * 2;
