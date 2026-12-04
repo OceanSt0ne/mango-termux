@@ -31,7 +31,7 @@ Architecture:
 
 Limitations:
 
-- Adreno only. MediaTek, Exynos, Tensor and other SoCs are unsupported.
+- Adreno (Freedreno / Turnip + Zink) is supported; MediaTek, Exynos, Tensor and other SoCs are unsupported. Mali (Panfrost) support is in development (soon).
 - Termux:X11 has no DRI3, so AHB frames are copied through SHM.
 - The default Xwayland server is a stable no-glamor server with indirect GLX.
 
@@ -39,7 +39,7 @@ Limitations:
 
 ```bash
 apt update && apt install git -y
-git clone https://github.com/danil2008goyt-maker/mango-termux.git
+git clone https://github.com/OceanSt0ne/mango-termux.git
 cd mango-termux
 bash setup.sh
 ```
