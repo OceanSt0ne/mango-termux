@@ -941,7 +941,7 @@ restore_terminal_desktops() {
         restore_terminal_desktop "$file"
         ;;
       *)
-        grep -q 'mango-host-run' "$file" && restore_terminal_desktop "$file"
+        grep -q 'mango-host-run' "$file" && restore_terminal_desktop "$file" || true
         ;;
     esac
   done < <(find "$PREFIX/share/applications" -maxdepth 1 -type f -name '*.desktop' -print0 2>/dev/null || true)
@@ -1052,7 +1052,7 @@ ensure_noctalia_autostart() {
   fi
 
   [[ -f $conf ]] || return 0
-  grep -qE '^[[:space:]]*source(_optional)?[[:space:]]*=[[:space:]]*.*mics\.conf' "$conf" && return 0
+  grep -qE '^[[:space:]]*source(_optional)?[[:space:]]*=[[:space:]]*.*mics\.conf' "$conf" && return 0 || true
   tmp="$(mktemp "${conf}.tmp.XXXXXX")" || return 0
   cp "$conf" "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
   printf '\n# Noctalia autostart (mics.conf)\nsource=./mics.conf\n' >>"$tmp"
@@ -1078,17 +1078,18 @@ cleanup_legacy_commands() {
 apply_integrations() {
   info ""
   info "==> Applying desktop integrations"
-  cleanup_legacy_commands
-  restore_terminal_desktops
+  cleanup_legacy_commands || true
+  restore_terminal_desktops || true
   if [[ "$install_integrations" == 1 ]]; then
-    install_firefox_wrapper
-    patch_firefox_desktops
-    create_terminal_configs
-    ensure_terminal_env
+    install_firefox_wrapper || true
+    patch_firefox_desktops || true
+    create_terminal_configs || true
+    ensure_terminal_env || true
   fi
   if [[ "$install_noctalia" == 1 && -x "$PREFIX/bin/noctalia" ]]; then
-    ensure_noctalia_autostart
+    ensure_noctalia_autostart || true
   fi
+  return 0
 }
 
 install_mango() {
