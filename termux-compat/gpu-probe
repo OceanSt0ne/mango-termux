@@ -1,0 +1,145 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Probe the native Noctalia glibc GPU stack and print the real renderer/ICD.
+#
+# Usage: gpu-probe [--check]
+#
+#   --check   return non-zero when KGSL is present but the renderer is software
+#
+# The probe is read-only. It runs the rootfs eglinfo/vulkaninfo under the same
+# glibc loader and environment that the Noctalia launcher uses, so the printed
+# renderer is the one Noctalia actually gets (Zink over Turnip on Adreno).
+set -euo pipefail
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+priv="$PREFIX/libexec/mango-termux"
+runtime_env="$priv/runtime.env"
+check=0
+[[ ${1:-} == --check ]] && check=1
+# Preserve an explicit override across runtime.env, which records the detected
+# model for the installed device.
+gpu_model_override="${NOCTALIA_GPU_MODEL:-}"
+
+if [[ -f $runtime_env ]]; then
+  # shellcheck disable=SC1090
+  set -a
+  source "$runtime_env"
+  set +a
+fi
+
+rootfs="${NOCTALIA_ROOTFS:-}"
+loader="${NOCTALIA_LOADER:-$priv/termux-glibc-libs/ld-linux-aarch64.so.1}"
+rpath="${NOCTALIA_RPATH:-$priv/rootfs-libs:$priv/termux-glibc-libs}"
+icd="${VK_ICD_FILENAMES:-${NOCTALIA_VULKAN_FREEDRENO:-}}"
+egl_manifest="${NOCTALIA_EGL_VENDOR_FILENAMES:-$priv/egl_vendor.d/50_mesa.json}"
+libgl="${NOCTALIA_LIBGL_DRIVERS:-$priv/rootfs-libs/dri}"
+runtime_dir="${XDG_RUNTIME_DIR:-$PREFIX/tmp}"
+
+gpu_model="${gpu_model_override:-${NOCTALIA_GPU_MODEL:-}}"
+if [[ -z $gpu_model && -r /sys/class/kgsl/kgsl-3d0/gpu_model ]]; then
+  gpu_model="$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || true)"
+  gpu_model="${gpu_model//[[:space:]]/}"
+fi
+kgsl=no
+[[ -e /dev/kgsl-3d0 ]] && kgsl=yes
+low_end=no
+case "$gpu_model" in
+  *Adreno4*|*Adreno5*|*Adreno6[0-2][0-9]*|*A4[0-9][0-9]*|*A5[0-9][0-9]*|*A6[0-2][0-9]*)
+    low_end=yes
+    ;;
+esac
+
+printf 'GPU: %s (KGSL=%s, low-end=%s)\n' "${gpu_model:-unknown}" "$kgsl" "$low_end"
+printf 'ICD: %s\n' "${icd:-<unset>}"
+driver_kgsl=no
+if [[ -n $icd && -f $icd ]]; then
+  lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$icd" | head -1)"
+  [[ $lib == /* ]] || lib="$(dirname "$icd")/$lib"
+  printf 'ICD library: %s (%s)\n' "$lib" "$([[ -e $lib ]] && echo exists || echo MISSING)"
+  if [[ -e $lib ]] && grep -aq '/dev/kgsl-3d0' "$lib" 2>/dev/null; then
+    driver_kgsl=yes
+  fi
+  printf 'ICD KGSL support: %s\n' "$driver_kgsl"
+fi
+printf 'EGL manifest: %s\n' "$egl_manifest"
+printf 'LIBGL_DRIVERS_PATH: %s\n' "$libgl"
+printf 'MESA_LOADER_DRIVER_OVERRIDE=%s GALLIUM_DRIVER=%s\n' \
+  "${MESA_LOADER_DRIVER_OVERRIDE:-}" "${GALLIUM_DRIVER:-}"
+printf 'TU_DEBUG=%s MESA_VK_WSI_DEBUG=%s MESA_VK_WSI_PRESENT_MODE=%s\n' \
+  "${TU_DEBUG:-}" "${MESA_VK_WSI_DEBUG:-}" "${MESA_VK_WSI_PRESENT_MODE:-}"
+
+if [[ -z $icd || ! -f $icd ]]; then
+  printf 'GL_RENDERER: unavailable (no private Vulkan ICD)\n'
+  if [[ $check == 1 ]]; then
+    exit 1
+  fi
+  exit 0
+fi
+if [[ -z $rootfs || ! -x $loader ]]; then
+  printf 'GL_RENDERER: unavailable (rootfs or glibc loader missing)\n'
+  if [[ $check == 1 ]]; then
+    exit 1
+  fi
+  exit 0
+fi
+
+mkdir -p "$runtime_dir" 2>/dev/null || true
+glibc_run=("$loader" --library-path "$rpath")
+renderer=""
+out=""
+
+if [[ -x "$rootfs/usr/bin/eglinfo" ]]; then
+  out="$(env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+    XDG_RUNTIME_DIR="$runtime_dir" EGL_PLATFORM=surfaceless \
+    __EGL_VENDOR_LIBRARY_FILENAMES="$egl_manifest" \
+    LIBGL_DRIVERS_PATH="$libgl" \
+    VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" \
+    MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}" \
+    GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}" \
+    TU_DEBUG="${TU_DEBUG:-noconform}" \
+    MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}" \
+    MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}" \
+    ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}" \
+    LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-0}" \
+    "${glibc_run[@]}" "$rootfs/usr/bin/eglinfo" -B 2>&1 || true)"
+  renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL ES profile renderer:[[:space:]]*//p' | head -1)"
+  if [[ -z $renderer ]]; then
+    renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL core profile renderer:[[:space:]]*//p' | head -1)"
+  fi
+fi
+
+if [[ -z $renderer && -x "$rootfs/usr/bin/vulkaninfo" ]]; then
+  out="$(env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+    XDG_RUNTIME_DIR="$runtime_dir" \
+    VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" \
+    TU_DEBUG="${TU_DEBUG:-noconform}" \
+    "${glibc_run[@]}" "$rootfs/usr/bin/vulkaninfo" --summary 2>&1 || true)"
+  renderer="$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*deviceName[[:space:]]*=[[:space:]]*//p' | head -1)"
+  [[ -n $renderer ]] && renderer="Vulkan: $renderer"
+fi
+
+if [[ -n $renderer ]]; then
+  printf 'GL_RENDERER: %s\n' "$renderer"
+else
+  printf 'GL_RENDERER: unavailable (eglinfo/vulkaninfo probe failed)\n'
+fi
+
+if [[ $kgsl == yes && -n $renderer ]]; then
+  case "$renderer" in
+    *llvmpipe*|*swrast*|*softpipe*)
+      printf 'WARNING: KGSL is present but the renderer is software (%s)\n' "$renderer" >&2
+      printf '  reason: no KGSL-capable Turnip, or Zink failed to initialize\n' >&2
+      printf '  repair: termux-compat/build-arch-turnip.sh; install-noctalia-termux.sh --force\n' >&2
+      if [[ $check == 1 ]]; then
+        exit 1
+      fi
+      ;;
+    *)
+      printf 'HWA: hardware rendering active (%s)\n' "$renderer"
+      ;;
+  esac
+elif [[ $kgsl == yes && $driver_kgsl == no ]]; then
+  printf 'WARNING: KGSL is present but the selected ICD has no KGSL support\n' >&2
+  if [[ $check == 1 ]]; then
+    exit 1
+  fi
+fi

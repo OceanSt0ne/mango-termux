@@ -154,13 +154,13 @@ ensure_native_binary() {
 		exit 1
 	fi
 	chmod 0755 "$tmp"
-	if ! patchelf --set-interpreter "$loader" --force-rpath \
+	if ! env -u LD_LIBRARY_PATH patchelf --set-interpreter "$loader" --force-rpath \
 		--set-rpath "$rootfs_rpath" "$tmp"; then
 		rm -f "$tmp"
 		echo "error: patchelf failed to prepare the native Noctalia binary" >&2
 		exit 1
 	fi
-	if ! patchelf --replace-needed libstdc++.so.6 "$libstdcpp" "$tmp"; then
+	if ! env -u LD_LIBRARY_PATH patchelf --replace-needed libstdc++.so.6 "$libstdcpp" "$tmp"; then
 		rm -f "$tmp"
 		echo "error: patchelf failed to pin rootfs libstdc++" >&2
 		exit 1
