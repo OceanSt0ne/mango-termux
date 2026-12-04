@@ -1,15 +1,16 @@
 #!/data/data/com.termux/files/usr/bin/bash
 #
-# setup.sh - single interactive installer for mango-termux.
+# setup.sh - interactive TUI installer for mango-termux.
 #
 # It installs the Termux build dependencies, optionally the Noctalia shell and
 # the desktop integrations, configures the selected GPU/X11 backends, and
 # finally installs the single user-facing launcher: mango-termux.
 #
 # Usage:
-#   bash setup.sh                 interactive installation
+#   bash setup.sh                 interactive TUI installation
 #   bash setup.sh --from-profile  reinstall/update using the saved profile
-#   bash setup.sh --yes           accept the default answers
+#   bash setup.sh --yes           accept all defaults (non-interactive)
+#   bash setup.sh --no-deps       skip package installation
 #   bash setup.sh --help
 set -euo pipefail
 
@@ -55,10 +56,10 @@ info() {
 
 usage() {
   cat <<'EOF'
-Install or update mango-termux with one interactive pipeline.
+Install or update mango-termux with an interactive TUI installer.
 
 Options:
-  --from-profile  Reuse $PREFIX/etc/mango-termux/setup.conf without prompts.
+  --from-profile  Reuse $PREFIX/etc/mango-termux/install.env without prompts.
   --with-deps     With --from-profile, install/update system packages too.
   --yes           Accept all default answers (non-interactive).
   --no-deps       Do not touch the package manager (for offline reinstalls).
@@ -66,7 +67,7 @@ Options:
   -h, --help      Show this help.
 
 The installer writes the selected configuration to:
-  $PREFIX/etc/mango-termux/setup.conf
+  $PREFIX/etc/mango-termux/install.env
 
 After installation the only launcher you need is:
   mango-termux
@@ -86,8 +87,8 @@ while (($#)); do
   shift
 done
 
-if ((from_profile)) && [[ ! -r $profile ]]; then
-  die "saved profile not found: $profile (run: bash setup.sh)"
+if ((from_profile)) && [[ ! -r $install_env && ! -r $profile ]]; then
+  die "saved profile not found: $install_env (run: bash setup.sh)"
 fi
 
 load_profile() {
@@ -112,24 +113,211 @@ install_noctalia="${MANGO_WITH_NOCTALIA:-}"
 install_integrations="${MANGO_WITH_PATCHES:-}"
 driver="${MANGO_DRIVER:-}"
 
-ask() {
-  local prompt="$1" default="$2" answer=""
-  if ((assume_yes)) || [[ ! -t 0 ]]; then
-    printf '%s' "$default"
-    return 0
-  fi
-  read -r -p "$prompt [$default]: " answer || true
-  printf '%s' "${answer:-$default}"
+# =====================================================================
+# Pure-Bash TUI renderer (ANSI escape codes, no dialog/whiptail)
+# =====================================================================
+
+restore_cursor() {
+  printf '\033[?25h' >&2  # show cursor
+  stty echo 2>/dev/null || true
+}
+trap 'restore_cursor' EXIT INT TERM
+
+tui_clear() {
+  printf '\033[H\033[2J'
 }
 
-ask_yes_no() {
-  local prompt="$1" default="$2" answer
-  answer="$(ask "$prompt (Y/n)" "$default")"
-  case "${answer,,}" in
-    y|yes|1|true|on|д|да) return 0 ;;
-    *) return 1 ;;
-  esac
+tui_hide_cursor() {
+  printf '\033[?25l' >&2
 }
+
+tui_show_cursor() {
+  printf '\033[?25h' >&2
+}
+
+# Draw a double-line box title: ┌─────┐ / │ title │ / └─────┘
+tui_draw_box() {
+  local title="$1" step="$2"
+  local width=60
+  local i pad spad
+  printf '\033[1;36m'  # cyan
+  printf '┌'
+  for ((i = 0; i < width - 2; i++)); do printf '─'; done
+  printf '┐\n'
+  printf '│'
+  pad=$(( (width - 2 - ${#title}) / 2 ))
+  (( pad < 0 )) && pad=0
+  printf '%*s%s%*s' "$pad" "" "$title" "$((width - 2 - pad - ${#title}))" ""
+  printf '│\n'
+  if [[ -n $step ]]; then
+    printf '│'
+    spad=$(( (width - 2 - ${#step}) / 2 ))
+    (( spad < 0 )) && spad=0
+    printf '%*s%s%*s' "$spad" "" "$step" "$((width - 2 - spad - ${#step}))" ""
+    printf '│\n'
+  fi
+  printf '└'
+  for ((i = 0; i < width - 2; i++)); do printf '─'; done
+  printf '┘\033[0m\n'
+}
+
+# Draw one menu item:  > [1] label  desc
+tui_draw_item() {
+  local idx="$1" label="$2" desc="$3" disabled="$4"
+  local num=$((idx + 1))
+  if [[ $idx -eq $TUI_SELECTED ]]; then
+    printf '\033[1;33m> \033[0m'  # yellow highlight
+  else
+    printf '  '
+  fi
+  if [[ $disabled == "1" ]]; then
+    printf '\033[0;90m'  # dim gray (unavailable)
+  elif [[ $idx -eq $TUI_SELECTED ]]; then
+    printf '\033[1;32m'  # bright green (selected)
+  else
+    printf '\033[0;37m'  # white
+  fi
+  printf '[%d] %s' "$num" "$label"
+  if [[ -n $desc ]]; then
+    printf '  %s' "$desc"
+  fi
+  printf '\033[0m\n'
+}
+
+# Read one keypress, handling ANSI escape sequences for arrow keys.
+tui_get_key() {
+  local key="" k2="" k3=""
+  IFS= read -rsn1 key || true
+  if [[ $key == $'\x1b' ]]; then
+    IFS= read -rsn1 k2 || true
+    if [[ $k2 == '[' ]]; then
+      IFS= read -rsn1 k3 || true
+      case $k3 in
+        A) printf 'UP' ;;
+        B) printf 'DOWN' ;;
+        *) printf 'ESC' ;;
+      esac
+    else
+      printf 'ESC'
+    fi
+    return
+  fi
+  if [[ $key == $'\n' || $key == $'\r' ]]; then
+    printf 'ENTER'
+    return
+  fi
+  if [[ $key == $'\x7f' || $key == $'\b' ]]; then
+    printf 'BACK'
+    return
+  fi
+  printf '%s' "$key"
+}
+
+# Run a TUI menu. Globals used:
+#   TUI_TITLE  TUI_STEP  TUI_HINT  TUI_SELECTED  TUI_STATUS  TUI_STATUS_COLOR
+#   TUI_INFO   (array of extra info lines shown between box and items)
+#   TUI_ITEMS  (array of "label|desc|disabled")
+# Echoes the selected index (0-based) or "BACK".
+tui_input_loop() {
+  local key item_count=${#TUI_ITEMS[@]}
+  TUI_SELECTED=0
+  TUI_STATUS=""
+  TUI_STATUS_COLOR=""
+
+  tui_hide_cursor
+
+  while true; do
+    tui_clear
+    tui_draw_box "$TUI_TITLE" "$TUI_STEP"
+    printf '\n'
+
+    # Extra info lines (summary, warnings, etc.)
+    if (( ${#TUI_INFO[@]} > 0 )); then
+      local line
+      for line in "${TUI_INFO[@]}"; do
+        printf '  %s\n' "$line"
+      done
+      printf '\n'
+    fi
+
+    local i label desc disabled
+    for ((i = 0; i < item_count; i++)); do
+      IFS='|' read -r label desc disabled <<< "${TUI_ITEMS[$i]}"
+      tui_draw_item "$i" "$label" "$desc" "${disabled:-0}"
+    done
+
+    printf '\n'
+    if [[ -n $TUI_STATUS ]]; then
+      printf '%b\n' "$TUI_STATUS_COLOR$TUI_STATUS\033[0m"
+    fi
+    printf '\n\033[0;36m%s\033[0m\n' "$TUI_HINT"
+
+    key="$(tui_get_key)"
+    case "$key" in
+      UP)
+        if (( TUI_SELECTED > 0 )); then
+          ((TUI_SELECTED--))
+        else
+          TUI_SELECTED=$((item_count - 1))
+        fi
+        ;;
+      DOWN)
+        if (( TUI_SELECTED < item_count - 1 )); then
+          ((TUI_SELECTED++))
+        else
+          TUI_SELECTED=0
+        fi
+        ;;
+      ENTER)
+        IFS='|' read -r _ _ disabled <<< "${TUI_ITEMS[$TUI_SELECTED]}"
+        if [[ $disabled == "1" ]]; then
+          TUI_STATUS="This option is not available yet. Please select another."
+          TUI_STATUS_COLOR='\033[0;31m'
+        else
+          tui_show_cursor
+          printf '%d' "$TUI_SELECTED"
+          return 0
+        fi
+        ;;
+      [1-9])
+        local d=$((10#$key - 1))
+        if (( d >= 0 && d < item_count )); then
+          IFS='|' read -r _ _ disabled <<< "${TUI_ITEMS[$d]}"
+          if [[ $disabled == "1" ]]; then
+            TUI_STATUS="This option is not available yet. Please select another."
+            TUI_STATUS_COLOR='\033[0;31m'
+          else
+            tui_show_cursor
+            printf '%d' "$d"
+            return 0
+          fi
+        fi
+        ;;
+      0)
+        if (( item_count > 9 )); then
+          IFS='|' read -r _ _ disabled <<< "${TUI_ITEMS[9]}"
+          if [[ $disabled == "1" ]]; then
+            TUI_STATUS="This option is not available yet. Please select another."
+            TUI_STATUS_COLOR='\033[0;31m'
+          else
+            tui_show_cursor
+            printf '9'
+            return 0
+          fi
+        fi
+        ;;
+      BACK|ESC|q|Q)
+        tui_show_cursor
+        printf 'BACK'
+        return 0
+        ;;
+    esac
+  done
+}
+
+# =====================================================================
+# Installation logic (unchanged, only UI replaced)
+# =====================================================================
 
 pkg_installed() {
   command -v dpkg >/dev/null 2>&1 && dpkg -s "$1" >/dev/null 2>&1
@@ -186,114 +374,213 @@ stage_dependencies() {
   info "    package step complete"
 }
 
-choose_x11_backend() {
-  local default_choice=1 answer
+# --- Stage 1: X11 Server ----------------------------------------------
+
+tui_stage_x11() {
   if ((from_profile)); then
-    # Keep the saved choice when re-applying a profile (update.sh).
-    info ""
-    info "==> Step 1: X11 server"
-    info "    using saved backend: ${x11_cmd:-termux-x11}"
+    info "Step 1/5: X11 server — using saved: ${x11_cmd:-termux-x11}"
     return 0
   fi
+  if ((assume_yes)) || [[ ! -t 0 ]]; then
+    x11_cmd=termux-x11
+    info "Step 1/5: X11 server — default: termux-x11"
+    return 0
+  fi
+
   if command -v termux-x11-extra >/dev/null 2>&1 || pkg_installed termux-x11-extra; then
-    info ""
-    info "==> Step 1: X11 server"
-    info "    1) termux-x11 (default)"
-    info "    2) termux-x11-extra"
-    answer="$(ask "Select the X11 server" "1")"
-    case "$answer" in
-      2|termux-x11-extra|extra) x11_cmd=termux-x11-extra ;;
-      *) x11_cmd=termux-x11 ;;
+    TUI_TITLE="MANGO-TERMUX SETUP"
+    TUI_STEP="Step 1/5: Select X11 Server"
+    TUI_HINT="↑/↓ - move, Enter - select"
+    TUI_INFO=()
+    TUI_ITEMS=(
+      "termux-x11 (Default)|The standard Termux:X11 server|0"
+      "termux-x11-extra|Extended Termux:X11 server (extra features)|0"
+    )
+    local choice
+    choice="$(tui_input_loop)"
+    if [[ $choice == "BACK" ]]; then
+      die "Installation cancelled."
+    fi
+    case "$choice" in
+      0) x11_cmd=termux-x11 ;;
+      1) x11_cmd=termux-x11-extra ;;
     esac
   else
     x11_cmd=termux-x11
-    info ""
-    info "==> Step 1: X11 server"
-    info "    termux-x11-extra is not installed; using termux-x11"
+    info "Step 1/5: X11 server — termux-x11-extra is not installed; using termux-x11"
   fi
 }
 
-choose_noctalia() {
+# --- Stage 2: Noctalia Shell ------------------------------------------
+
+tui_stage_noctalia() {
   if ((from_profile)); then
+    info "Step 2/5: Noctalia shell — using saved: $([[ $install_noctalia == 1 ]] && echo Yes || echo No)"
     return 0
   fi
-  info ""
-  info "==> Step 2: Noctalia shell"
-  if ask_yes_no "Install the Noctalia desktop shell?" "y"; then
+  if ((assume_yes)) || [[ ! -t 0 ]]; then
     install_noctalia=1
-  else
-    install_noctalia=0
-  fi
-}
-
-choose_integrations() {
-  if ((from_profile)); then
+    info "Step 2/5: Noctalia shell — Yes (default)"
     return 0
   fi
-  info ""
-  info "==> Step 3: Patches and integrations"
-  info "    Firefox GPU launcher, terminal desktop entries, TERMINAL env, autostart."
-  if ask_yes_no "Install additional patches and integrations?" "y"; then
-    install_integrations=1
-  else
-    install_integrations=0
+
+  TUI_TITLE="MANGO-TERMUX SETUP"
+  TUI_STEP="Step 2/5: Noctalia Desktop Shell"
+  TUI_HINT="↑/↓ - move, Enter - select"
+  TUI_INFO=()
+  TUI_ITEMS=(
+    "Yes — Install Noctalia Shell|Install the native Noctalia desktop shell|0"
+    "No — Skip Noctalia|Install MangoWM only|0"
+  )
+  local choice
+  choice="$(tui_input_loop)"
+  if [[ $choice == "BACK" ]]; then
+    die "Installation cancelled."
   fi
+  case "$choice" in
+    0) install_noctalia=1 ;;
+    1) install_noctalia=0 ;;
+  esac
 }
 
-choose_driver() {
-  local answer
+# --- Stage 3: Additional Patches & Integrations -----------------------
+
+tui_stage_integrations() {
+  if ((from_profile)); then
+    info "Step 3/5: Integrations — using saved: $([[ $install_integrations == 1 ]] && echo Yes || echo No)"
+    return 0
+  fi
+  if ((assume_yes)) || [[ ! -t 0 ]]; then
+    install_integrations=1
+    info "Step 3/5: Integrations — Yes (default)"
+    return 0
+  fi
+
+  TUI_TITLE="MANGO-TERMUX SETUP"
+  TUI_STEP="Step 3/5: Additional Patches & Integrations"
+  TUI_HINT="↑/↓ - move, Enter - select"
+  TUI_INFO=(
+    "Firefox GPU launcher, terminal desktop entries, TERMINAL env, Noctalia autostart."
+  )
+  TUI_ITEMS=(
+    "Yes — Install Patches & Integrations|Apply desktop integrations and Firefox wrapper|0"
+    "No — Minimal Installation|Skip integrations, MangoWM only|0"
+  )
+  local choice
+  choice="$(tui_input_loop)"
+  if [[ $choice == "BACK" ]]; then
+    die "Installation cancelled."
+  fi
+  case "$choice" in
+    0) install_integrations=1 ;;
+    1) install_integrations=0 ;;
+  esac
+}
+
+# --- Stage 4: Graphics Driver -----------------------------------------
+
+tui_stage_driver() {
   if ((from_profile)); then
     case "$driver" in
       freedreno|"") driver=freedreno ;;
       *) die "unsupported driver in the saved profile: $driver" ;;
     esac
+    info "Step 4/5: Graphics driver — using saved: $driver"
     return 0
   fi
-  info ""
-  info "==> Step 4: Graphics driver"
-  while :; do
-    info "    1) freedreno (Adreno / Turnip + Zink)"
-    info "    2) panfrost (Mali - soon / скоро)"
-    answer="$(ask "Select the GPU driver" "1")"
-    case "$answer" in
-      1|freedreno)
-        driver=freedreno
-        return 0
-        ;;
-      2|panfrost)
-        info ""
-        info "    Panfrost support is coming soon (soon / скоро)."
-        info "    Please use freedreno for now."
-        info ""
-        if ((assume_yes)) || [[ ! -t 0 ]]; then
-          driver=freedreno
-          return 0
-        fi
-        ;;
-      *)
-        info "    Please choose 1 (freedreno) or 2 (panfrost)."
-        ;;
-    esac
-  done
+  if ((assume_yes)) || [[ ! -t 0 ]]; then
+    driver=freedreno
+    info "Step 4/5: Graphics driver — freedreno (default)"
+    return 0
+  fi
+
+  local panfrost_disabled=0
+  TUI_TITLE="MANGO-TERMUX SETUP"
+  TUI_STEP="Step 4/5: Graphics Driver"
+  TUI_HINT="↑/↓ - move, Enter - select"
+  TUI_INFO=()
+  TUI_ITEMS=(
+    "Freedreno (Adreno / Turnip + Zink + KGSL)|Hardware acceleration for Adreno GPUs|0"
+    "Panfrost (Mali — Soon)|Coming soon — not yet available|1"
+  )
+  local choice
+  choice="$(tui_input_loop)"
+  if [[ $choice == "BACK" ]]; then
+    die "Installation cancelled."
+  fi
+  case "$choice" in
+    0)
+      driver=freedreno
+      ;;
+    1)
+      # Panfrost selected: show "soon" warning and stay on this screen
+      TUI_STATUS="Panfrost support is coming soon! Please select Freedreno."
+      TUI_STATUS_COLOR='\033[0;33m'
+      # Re-run the same screen (loop back)
+      tui_stage_driver
+      return
+      ;;
+  esac
 }
 
-print_summary() {
+# --- Stage 5: Summary & Confirmation ----------------------------------
+
+tui_stage_summary() {
   local x11_label noctalia_label integrations_label
   case "$x11_cmd" in
     termux-x11-extra) x11_label="termux-x11-extra" ;;
     *) x11_label="termux-x11" ;;
   esac
-  [[ "$install_noctalia" == 1 ]] && noctalia_label="yes" || noctalia_label="no"
-  [[ "$install_integrations" == 1 ]] && integrations_label="yes" || integrations_label="no"
+  [[ "$install_noctalia" == 1 ]] && noctalia_label="Yes" || noctalia_label="No"
+  [[ "$install_integrations" == 1 ]] && integrations_label="Yes" || integrations_label="No"
 
-  info ""
-  info "==> Step 5: Summary"
-  info "    X11 server:          $x11_label"
-  info "    Noctalia shell:      $noctalia_label"
-  info "    Integrations:        $integrations_label"
-  info "    Graphics driver:     $driver (Turnip + Zink / KGSL)"
-  info ""
+  if ((from_profile)) || ((assume_yes)) || [[ ! -t 0 ]]; then
+    info "Step 5/5: Summary & Confirmation"
+    info "  X11 Server:      $x11_label"
+    info "  Noctalia Shell:  $noctalia_label"
+    info "  Integrations:    $integrations_label"
+    info "  Graphics Driver: $driver (Turnip + Zink / KGSL)"
+    return 0
+  fi
+
+  TUI_TITLE="MANGO-TERMUX SETUP"
+  TUI_STEP="Step 5/5: Summary & Confirmation"
+  TUI_HINT="↑/↓ - move, Enter - select"
+  TUI_INFO=(
+    "X11 Server     : $x11_label"
+    "Noctalia Shell : $noctalia_label"
+    "Integrations   : $integrations_label"
+    "Graphics Driver: $driver (Turnip + Zink / KGSL)"
+  )
+  TUI_ITEMS=(
+    "Start Installation|Begin installing with the selected options|0"
+    "Restart Setup|Go back and change options|0"
+    "Exit|Cancel installation|0"
+  )
+
+  while true; do
+    local choice
+    choice="$(tui_input_loop)"
+    if [[ $choice == "BACK" ]]; then
+      die "Installation cancelled."
+    fi
+    case "$choice" in
+      0)
+        return 0  # proceed with installation
+        ;;
+      1)
+        return 1  # restart setup
+        ;;
+      2)
+        die "Installation cancelled."
+        ;;
+    esac
+  done
 }
+
+# =====================================================================
+# Remaining installation helpers (unchanged from previous version)
+# =====================================================================
 
 write_profile() {
   local tmp
@@ -777,25 +1064,45 @@ install_noctalia_stack() {
   fi
 }
 
-stage_dependencies
-choose_x11_backend
-choose_noctalia
-choose_integrations
-choose_driver
-print_summary
+# =====================================================================
+# Main flow
+# =====================================================================
 
-if ((!assume_yes)) && ((!from_profile)); then
-  if ! ask_yes_no "Continue installation?" "y"; then
-    info "Installation cancelled."
-    exit 0
-  fi
+stage_dependencies
+
+if ((from_profile)); then
+  # Profile already loaded; skip all TUI stages.
+  :
+elif ((assume_yes)); then
+  # Non-interactive: use defaults for all stages.
+  x11_cmd="${x11_cmd:-termux-x11}"
+  install_noctalia="${install_noctalia:-1}"
+  install_integrations="${install_integrations:-1}"
+  driver="${driver:-freedreno}"
+else
+  # Interactive TUI flow.
+  while true; do
+    tui_stage_x11
+    tui_stage_noctalia
+    tui_stage_integrations
+    tui_stage_driver
+    if tui_stage_summary; then
+      break  # proceed with installation
+    fi
+    # tui_stage_summary returned non-zero: user chose "Restart Setup",
+    # so the while loop repeats all TUI stages.
+  done
 fi
 
 write_profile
 install_mango
 install_noctalia_stack
+# Desktop integration cleanup is best-effort; do not let a minor issue
+# abort a successful build/install.
+set +e
 apply_integrations
 cleanup_legacy_commands
+set -e
 
 info ""
 info "Installation complete."
@@ -803,3 +1110,5 @@ info "Start the session with:"
 info "  mango-termux"
 info "Update later with:"
 info "  bash update.sh"
+
+exit 0
