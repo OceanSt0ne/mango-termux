@@ -78,29 +78,29 @@ export PATH
 
 # Read the selection made by setup.sh. The profile is intentionally optional:
 # existing installations keep working with the built-in defaults.
-setup_profile="$prefix/etc/mango-termux/setup.conf"
-if [[ -r $setup_profile ]]; then
+install_env="$prefix/etc/mango-termux/install.env"
+if [[ -r $install_env ]]; then
   set -a
   # shellcheck disable=SC1090
-  . "$setup_profile"
+  . "$install_env"
   set +a
 fi
-x11_backend="${MANGO_SETUP_X11_BACKEND:-termux-x11}"
-case "$x11_backend" in
+MANGO_X11_CMD="${MANGO_X11_CMD:-termux-x11}"
+case "$MANGO_X11_CMD" in
   termux-x11-extra)
     x11_command="termux-x11-extra"
     x11_preference_command="termux-x11-extra-preference"
     ;;
   *)
-    x11_backend="termux-x11"
+    MANGO_X11_CMD="termux-x11"
     x11_command="termux-x11"
     x11_preference_command="termux-x11-preference"
     ;;
 esac
-if [[ "$x11_backend" == "termux-x11-extra" ]] &&
+if [[ "$MANGO_X11_CMD" == "termux-x11-extra" ]] &&
    ! command -v "$x11_command" >/dev/null 2>&1; then
   prefix_warning="termux-x11-extra was selected but is not installed; using termux-x11"
-  x11_backend="termux-x11"
+  MANGO_X11_CMD="termux-x11"
   x11_command="termux-x11"
   x11_preference_command="termux-x11-preference"
 else
@@ -537,8 +537,8 @@ persist_session_env() {
       XCURSOR_SIZE \
       MANGO_TERMUX_RENDERER \
       MANGO_TERMUX_GPU \
-      MANGO_SETUP_X11_BACKEND \
-      MANGO_SETUP_DRIVER \
+      MANGO_X11_CMD \
+      MANGO_DRIVER \
       MANGO_GPU_MODEL \
       MANGO_LOW_END_GPU \
       MANGO_NO_DMABUF \
@@ -836,7 +836,7 @@ apply_termux_x11_input_prefs() {
   [[ -n "$prefs" ]] && prefs="$prefs $res_prefs" || prefs="$res_prefs"
   # shellcheck disable=SC2086
   if "$x11_preference_command" $prefs >/dev/null 2>&1; then
-    echo "Applied $x11_backend preferences: $prefs" >&2
+    echo "Applied $MANGO_X11_CMD preferences: $prefs" >&2
   fi
   return 0
 }
@@ -888,7 +888,7 @@ start_termux_x11() {
 
 if [[ "$backend" == "x11" ]]; then
   if ! x11_connected; then
-    echo "Starting Termux:X11 on $display ..." >&2
+    echo "Starting X11 backend: $MANGO_X11_CMD on $display ..." >&2
     mkdir -p "$sockdir"
     if ! start_termux_x11; then
       # A first launch can lose the race with an X server that is still
@@ -985,7 +985,7 @@ if [[ -n "$MANGO_GPU_MODEL" ]]; then
   printf 'mango: GPU=%s KGSL=%s low-end=%s renderer=%s X11=%s\n' \
     "$MANGO_GPU_MODEL" \
     "$([[ -e /dev/kgsl-3d0 ]] && echo yes || echo no)" \
-    "$MANGO_LOW_END_GPU" "$renderer" "$x11_backend" >&2
+    "$MANGO_LOW_END_GPU" "$renderer" "$MANGO_X11_CMD" >&2
 fi
 if [[ -e /dev/kgsl-3d0 && "$renderer" == "turnip" && -z "${kgsl_root:-}" ]]; then
   printf 'mango: warning: /dev/kgsl-3d0 is present but the KGSL Mesa stack is missing\n' >&2

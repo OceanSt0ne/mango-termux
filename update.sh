@@ -96,10 +96,11 @@ if command -v meson >/dev/null 2>&1 && [[ -f build/build.ninja ]]; then
 fi
 
 # Reapply the saved installation profile (Noctalia, integrations, driver).
-profile="$PREFIX/etc/mango-termux/setup.conf"
-if [[ -r $profile ]]; then
+install_env="$PREFIX/etc/mango-termux/install.env"
+if [[ -r $install_env ]]; then
   info "==> Reapplying saved installation profile"
-  bash ./setup.sh --from-profile --with-deps || \
+  # --from-profile makes setup.sh read install.env and skip interactive prompts.
+  bash ./setup.sh --from-profile --no-deps || \
     warn "profile reapplication had issues; mango-termux is still updated"
 elif ((!skip_deps)); then
   info "==> Running setup.sh to finalize the installation"
