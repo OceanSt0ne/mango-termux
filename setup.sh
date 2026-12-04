@@ -115,24 +115,36 @@ driver="${MANGO_DRIVER:-}"
 
 # =====================================================================
 # Pure-Bash TUI renderer (ANSI escape codes, no dialog/whiptail)
+# All TUI output goes to /dev/tty; all input is read from /dev/tty.
+# set -e is disabled around TUI code so a read() return != 0 does not abort.
 # =====================================================================
 
+# Resolve the output terminal for TUI drawing. Prefer /dev/tty (the real
+# controlling terminal) so the menu is visible even when stdout is redirected.
+# Fall back to stderr when /dev/tty is unavailable (e.g. under timeout or in
+# a non-interactive context).
+if [[ -w /dev/tty ]]; then
+  TUI_TTY="/dev/tty"
+else
+  TUI_TTY="/dev/stderr"
+fi
+
 restore_cursor() {
-  printf '\033[?25h' >&2  # show cursor
+  printf '\033[?25h' >"$TUI_TTY" 2>/dev/null  # show cursor
   stty echo 2>/dev/null || true
 }
 trap 'restore_cursor' EXIT INT TERM
 
 tui_clear() {
-  printf '\033[H\033[2J'
+  printf '\033[H\033[2J' >"$TUI_TTY"
 }
 
 tui_hide_cursor() {
-  printf '\033[?25l' >&2
+  printf '\033[?25l' >"$TUI_TTY"
 }
 
 tui_show_cursor() {
-  printf '\033[?25h' >&2
+  printf '\033[?25h' >"$TUI_TTY"
 }
 
 # Draw a double-line box title: ┌─────┐ / │ title │ / └─────┘
@@ -140,25 +152,25 @@ tui_draw_box() {
   local title="$1" step="$2"
   local width=60
   local i pad spad
-  printf '\033[1;36m'  # cyan
-  printf '┌'
-  for ((i = 0; i < width - 2; i++)); do printf '─'; done
-  printf '┐\n'
-  printf '│'
+  printf '\033[1;36m' >"$TUI_TTY"  # cyan
+  printf '┌' >"$TUI_TTY"
+  for ((i = 0; i < width - 2; i++)); do printf '─' >"$TUI_TTY"; done
+  printf '┐\n' >"$TUI_TTY"
+  printf '│' >"$TUI_TTY"
   pad=$(( (width - 2 - ${#title}) / 2 ))
   (( pad < 0 )) && pad=0
-  printf '%*s%s%*s' "$pad" "" "$title" "$((width - 2 - pad - ${#title}))" ""
-  printf '│\n'
+  printf '%*s%s%*s' "$pad" "" "$title" "$((width - 2 - pad - ${#title}))" "" >"$TUI_TTY"
+  printf '│\n' >"$TUI_TTY"
   if [[ -n $step ]]; then
-    printf '│'
+    printf '│' >"$TUI_TTY"
     spad=$(( (width - 2 - ${#step}) / 2 ))
     (( spad < 0 )) && spad=0
-    printf '%*s%s%*s' "$spad" "" "$step" "$((width - 2 - spad - ${#step}))" ""
-    printf '│\n'
+    printf '%*s%s%*s' "$spad" "" "$step" "$((width - 2 - spad - ${#step}))" "" >"$TUI_TTY"
+    printf '│\n' >"$TUI_TTY"
   fi
-  printf '└'
-  for ((i = 0; i < width - 2; i++)); do printf '─'; done
-  printf '┘\033[0m\n'
+  printf '└' >"$TUI_TTY"
+  for ((i = 0; i < width - 2; i++)); do printf '─' >"$TUI_TTY"; done
+  printf '┘\033[0m\n' >"$TUI_TTY"
 }
 
 # Draw one menu item:  > [1] label  desc
@@ -166,32 +178,33 @@ tui_draw_item() {
   local idx="$1" label="$2" desc="$3" disabled="$4"
   local num=$((idx + 1))
   if [[ $idx -eq $TUI_SELECTED ]]; then
-    printf '\033[1;33m> \033[0m'  # yellow highlight
+    printf '\033[1;33m> \033[0m' >"$TUI_TTY"  # yellow highlight
   else
-    printf '  '
+    printf '  ' >"$TUI_TTY"
   fi
   if [[ $disabled == "1" ]]; then
-    printf '\033[0;90m'  # dim gray (unavailable)
+    printf '\033[0;90m' >"$TUI_TTY"  # dim gray (unavailable)
   elif [[ $idx -eq $TUI_SELECTED ]]; then
-    printf '\033[1;32m'  # bright green (selected)
+    printf '\033[1;32m' >"$TUI_TTY"  # bright green (selected)
   else
-    printf '\033[0;37m'  # white
+    printf '\033[0;37m' >"$TUI_TTY"  # white
   fi
-  printf '[%d] %s' "$num" "$label"
+  printf '[%d] %s' "$num" "$label" >"$TUI_TTY"
   if [[ -n $desc ]]; then
-    printf '  %s' "$desc"
+    printf '  %s' "$desc" >"$TUI_TTY"
   fi
-  printf '\033[0m\n'
+  printf '\033[0m\n' >"$TUI_TTY"
 }
 
-# Read one keypress, handling ANSI escape sequences for arrow keys.
+# Read one keypress from /dev/tty, handling ANSI escape sequences for arrow keys.
+# Uses read -rsn1 -t 0.1 for escape-sequence parts so a lone Esc does not hang.
 tui_get_key() {
   local key="" k2="" k3=""
-  IFS= read -rsn1 key || true
+  IFS= read -rsn1 key <"$TUI_TTY" || true
   if [[ $key == $'\x1b' ]]; then
-    IFS= read -rsn1 k2 || true
+    IFS= read -rsn1 -t 0.1 k2 <"$TUI_TTY" || true
     if [[ $k2 == '[' ]]; then
-      IFS= read -rsn1 k3 || true
+      IFS= read -rsn1 -t 0.1 k3 <"$TUI_TTY" || true
       case $k3 in
         A) printf 'UP' ;;
         B) printf 'DOWN' ;;
@@ -226,18 +239,23 @@ tui_input_loop() {
 
   tui_hide_cursor
 
+  # Disable set -e for the duration of the TUI loop so that read() returning
+  # non-zero (e.g. timeout on escape-sequence parts) does not abort the script.
+  set +e
+
   while true; do
+    # Draw the full menu to /dev/tty BEFORE reading any key.
     tui_clear
     tui_draw_box "$TUI_TITLE" "$TUI_STEP"
-    printf '\n'
+    printf '\n' >"$TUI_TTY"
 
     # Extra info lines (summary, warnings, etc.)
     if (( ${#TUI_INFO[@]} > 0 )); then
       local line
       for line in "${TUI_INFO[@]}"; do
-        printf '  %s\n' "$line"
+        printf '  %s\n' "$line" >"$TUI_TTY"
       done
-      printf '\n'
+      printf '\n' >"$TUI_TTY"
     fi
 
     local i label desc disabled
@@ -246,14 +264,16 @@ tui_input_loop() {
       tui_draw_item "$i" "$label" "$desc" "${disabled:-0}"
     done
 
-    printf '\n'
+    printf '\n' >"$TUI_TTY"
     if [[ -n $TUI_STATUS ]]; then
-      printf '%b\n' "$TUI_STATUS_COLOR$TUI_STATUS\033[0m"
+      printf '%b\n' "$TUI_STATUS_COLOR$TUI_STATUS\033[0m" >"$TUI_TTY"
     fi
-    printf '\n\033[0;36m%s\033[0m\n' "$TUI_HINT"
+    printf '\n\033[0;36m%s\033[0m\n' "$TUI_HINT" >"$TUI_TTY"
 
-    key="$(tui_get_key)"
-    case "$key" in
+    # Read a single key from /dev/tty (no subshell pipe before read).
+    local tui_key=""
+    tui_key="$(tui_get_key)"
+    case "$tui_key" in
       UP)
         if (( TUI_SELECTED > 0 )); then
           ((TUI_SELECTED--))
@@ -276,11 +296,12 @@ tui_input_loop() {
         else
           tui_show_cursor
           printf '%d' "$TUI_SELECTED"
+          set -e
           return 0
         fi
         ;;
       [1-9])
-        local d=$((10#$key - 1))
+        local d=$((10#$tui_key - 1))
         if (( d >= 0 && d < item_count )); then
           IFS='|' read -r _ _ disabled <<< "${TUI_ITEMS[$d]}"
           if [[ $disabled == "1" ]]; then
@@ -289,6 +310,7 @@ tui_input_loop() {
           else
             tui_show_cursor
             printf '%d' "$d"
+            set -e
             return 0
           fi
         fi
@@ -302,6 +324,7 @@ tui_input_loop() {
           else
             tui_show_cursor
             printf '9'
+            set -e
             return 0
           fi
         fi
@@ -309,10 +332,13 @@ tui_input_loop() {
       BACK|ESC|q|Q)
         tui_show_cursor
         printf 'BACK'
+        set -e
         return 0
         ;;
     esac
   done
+
+  set -e
 }
 
 # =====================================================================
@@ -566,7 +592,7 @@ tui_stage_summary() {
     fi
     case "$choice" in
       0)
-        return 0  # proceed with installation
+        return 0  # proceed
         ;;
       1)
         return 1  # restart setup
@@ -1097,12 +1123,8 @@ fi
 write_profile
 install_mango
 install_noctalia_stack
-# Desktop integration cleanup is best-effort; do not let a minor issue
-# abort a successful build/install.
-set +e
 apply_integrations
 cleanup_legacy_commands
-set -e
 
 info ""
 info "Installation complete."
