@@ -14,7 +14,8 @@
 - [5. Нативная Noctalia](#5-нативная-noctalia)
 - [6. Конфигурация](#6-конфигурация)
 - [7. Устранение неполадок](#7-устранение-неполадок)
-- [8. Документация](#8-документация)
+- [8. Showcase](#8-showcase)
+- [9. Документация](#9-документация)
 
 ## 1. Обзор
 
@@ -151,7 +152,15 @@ mango-termux --gpu-probe --check
 - Нет Turnip с поддержкой KGSL: выполните `termux-compat/build-arch-turnip.sh`, затем `bash setup.sh --from-profile`.
 - `Termux glibc loader not found`: `apt install glibc-repo && apt update && apt install glibc-runner`.
 
-## 8. Документация
+## 8. Showcase
+
+Демонстрационные видео MangoWM на Termux (Adreno GPU, Turnip + Zink аппаратный рендеринг):
+
+- [Screenrecorder-2026-11-18](showcase/Screenrecorder-2026-11-18-20-45-14-762.mp4)
+- [VID_20261120_202547](showcase/VID_20261120_202547.mp4)
+- [VID_20261204_160743](showcase/VID_20261204_160743.mp4)
+
+## 9. Документация
 
 - [README.md](README.md) / [README_ru.md](README_ru.md) — актуальный двуязычный обзор.
 - [TERMUX_NOCTALIA.md](TERMUX_NOCTALIA.md) / [TERMUX_NOCTALIA_ru.md](TERMUX_NOCTALIA_ru.md) — подробное руководство по настройке, работе, проверке и устранению неполадок нативной Noctalia.
