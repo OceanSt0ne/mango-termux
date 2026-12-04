@@ -12,8 +12,9 @@
 #   PREFIX          Termux prefix (default: /data/data/com.termux/files/usr)
 #   SCENEFX_DIR     alternative scenefx source tree (default: <repository>/scenefx)
 #   MANGO_SKIP_KGSL 1 = do not install the private Freedreno/KGSL Mesa 27 stack
-#   MANGO_SKIP_INTEGRATIONS 1 = do not run mango-integrate after installation
-#   MANGO_SKIP_FIREFOX_FIX 1 = do not install the Firefox WebGL wrapper
+#
+# Desktop integrations and Noctalia are installed by setup.sh, not by this
+# build helper.
 set -euo pipefail
 
 # Resolve our own path so the script works from any cwd and through symlinks.
@@ -197,42 +198,8 @@ if [[ "${MANGO_SKIP_KGSL:-0}" != "1" && -e /dev/kgsl-3d0 ]]; then
   fi
 fi
 
-if [[ "${MANGO_SKIP_INTEGRATIONS:-0}" != "1" ]]; then
-  echo
-  echo "Applying mango integrations..."
-  integrate_args=(--quiet)
-  if [[ "${MANGO_SKIP_FIREFOX_FIX:-0}" == "1" ]]; then
-    integrate_args+=(--no-firefox)
-  fi
-  if ! "$PREFIX/bin/mango-integrate" "${integrate_args[@]}"; then
-    echo "warning: mango integrations were not applied." >&2
-    echo "  Run manually: $PREFIX/bin/mango-integrate ${integrate_args[*]}" >&2
-  fi
-
-  noctalia_rootfs=""
-  for candidate in "$PREFIX"/var/lib/proot-distro/installed-rootfs/* \
-                   "$PREFIX"/var/lib/proot-distro/containers/*/rootfs; do
-    if [[ -x "$candidate/usr/bin/noctalia" &&
-          -e "$candidate/lib/ld-linux-aarch64.so.1" &&
-          -e "$candidate/usr/lib/libstdc++.so.6" ]]; then
-      noctalia_rootfs="$candidate"
-      break
-    fi
-  done
-  installer="$self_dir/install-noctalia-termux.sh"
-  if [[ -f "$installer" && -n "$noctalia_rootfs" ]]; then
-    echo
-    echo "Installing the native Noctalia launcher..."
-    if ! "$installer" --quiet --no-integrate; then
-      echo "warning: the Noctalia installer failed." >&2
-      echo "  Run manually: $installer" >&2
-    fi
-  fi
-fi
-
 echo
-echo "Noctalia runs natively in Termux without proot; its binary is loaded from the existing rootfs."
-echo "Done. Start mango with:"
+echo "Done. Start MangoWM with:"
 echo "  mango-termux"
-echo "or:"
-echo "  $self_dir/run-mango.sh"
+echo "Desktop integrations and Noctalia are installed by setup.sh:"
+echo "  bash $self_dir/setup.sh"

@@ -76,11 +76,195 @@ case ":$PATH:" in
 esac
 export PATH
 
+# Read the selection made by setup.sh. The profile is intentionally optional:
+# existing installations keep working with the built-in defaults.
+setup_profile="$prefix/etc/mango-termux/setup.conf"
+if [[ -r $setup_profile ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$setup_profile"
+  set +a
+fi
+x11_backend="${MANGO_SETUP_X11_BACKEND:-termux-x11}"
+case "$x11_backend" in
+  termux-x11-extra)
+    x11_command="termux-x11-extra"
+    x11_preference_command="termux-x11-extra-preference"
+    ;;
+  *)
+    x11_backend="termux-x11"
+    x11_command="termux-x11"
+    x11_preference_command="termux-x11-preference"
+    ;;
+esac
+if [[ "$x11_backend" == "termux-x11-extra" ]] &&
+   ! command -v "$x11_command" >/dev/null 2>&1; then
+  prefix_warning="termux-x11-extra was selected but is not installed; using termux-x11"
+  x11_backend="termux-x11"
+  x11_command="termux-x11"
+  x11_preference_command="termux-x11-preference"
+else
+  prefix_warning=""
+fi
+
+# Read-only GPU/renderer probe. It is also used by setup.sh and the Noctalia
+# installer, so it lives here instead of a separate mango-* command.
+run_gpu_probe() {
+  local check=0 gpu_model_override kgsl low_end
+  [[ ${1:-} == --check ]] && check=1
+  gpu_model_override="${NOCTALIA_GPU_MODEL:-}"
+  local priv="$prefix/libexec/mango-termux"
+  local runtime_env="$priv/runtime.env"
+
+  if [[ -f $runtime_env ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$runtime_env"
+    set +a
+  fi
+
+  local rootfs="${NOCTALIA_ROOTFS:-}"
+  local loader="${NOCTALIA_LOADER:-$priv/termux-glibc-libs/ld-linux-aarch64.so.1}"
+  local rpath="${NOCTALIA_RPATH:-$priv/rootfs-libs:$priv/termux-glibc-libs}"
+  local icd="${VK_ICD_FILENAMES:-${NOCTALIA_VULKAN_FREEDRENO:-}}"
+  local egl_manifest="${NOCTALIA_EGL_VENDOR_FILENAMES:-$priv/egl_vendor.d/50_mesa.json}"
+  local libgl="${NOCTALIA_LIBGL_DRIVERS:-$priv/rootfs-libs/dri}"
+  local runtime_dir="${XDG_RUNTIME_DIR:-$prefix/tmp}"
+
+  gpu_model="${gpu_model_override:-${NOCTALIA_GPU_MODEL:-}}"
+  if [[ -z $gpu_model && -r /sys/class/kgsl/kgsl-3d0/gpu_model ]]; then
+    gpu_model="$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || true)"
+    gpu_model="${gpu_model//[[:space:]]/}"
+  fi
+  kgsl=no
+  [[ -e /dev/kgsl-3d0 ]] && kgsl=yes
+  low_end=no
+  case "$gpu_model" in
+    *Adreno4*|*Adreno5*|*Adreno6[0-2][0-9]*|*A4[0-9][0-9]*|*A5[0-9][0-9]*|*A6[0-2][0-9]*)
+      low_end=yes
+      ;;
+  esac
+
+  printf 'GPU: %s (KGSL=%s, low-end=%s)\n' "${gpu_model:-unknown}" "$kgsl" "$low_end"
+  printf 'ICD: %s\n' "${icd:-<unset>}"
+  local driver_kgsl=no lib
+  if [[ -n $icd && -f $icd ]]; then
+    lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$icd" | head -1)"
+    [[ $lib == /* ]] || lib="$(dirname "$icd")/$lib"
+    printf 'ICD library: %s (%s)\n' "$lib" "$([[ -e $lib ]] && echo exists || echo MISSING)"
+    if [[ -e $lib ]] && grep -aq '/dev/kgsl-3d0' "$lib" 2>/dev/null; then
+      driver_kgsl=yes
+    fi
+    printf 'ICD KGSL support: %s\n' "$driver_kgsl"
+  fi
+  printf 'EGL manifest: %s\n' "$egl_manifest"
+  printf 'LIBGL_DRIVERS_PATH: %s\n' "$libgl"
+  printf 'MESA_LOADER_DRIVER_OVERRIDE=%s GALLIUM_DRIVER=%s\n' \
+    "${MESA_LOADER_DRIVER_OVERRIDE:-}" "${GALLIUM_DRIVER:-}"
+  printf 'TU_DEBUG=%s MESA_VK_WSI_DEBUG=%s MESA_VK_WSI_PRESENT_MODE=%s\n' \
+    "${TU_DEBUG:-}" "${MESA_VK_WSI_DEBUG:-}" "${MESA_VK_WSI_PRESENT_MODE:-}"
+
+  if [[ -z $icd || ! -f $icd ]]; then
+    printf 'GL_RENDERER: unavailable (no private Vulkan ICD)\n'
+    ((check == 1)) && return 1
+    return 0
+  fi
+  if [[ -z $rootfs || ! -x $loader ]]; then
+    printf 'GL_RENDERER: unavailable (rootfs or glibc loader missing)\n'
+    ((check == 1)) && return 1
+    return 0
+  fi
+
+  mkdir -p "$runtime_dir" 2>/dev/null || true
+  local out="" renderer=""
+  if [[ -x "$rootfs/usr/bin/eglinfo" ]]; then
+    out="$(env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+      XDG_RUNTIME_DIR="$runtime_dir" EGL_PLATFORM=surfaceless \
+      __EGL_VENDOR_LIBRARY_FILENAMES="$egl_manifest" \
+      LIBGL_DRIVERS_PATH="$libgl" \
+      VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" \
+      MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}" \
+      GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}" \
+      TU_DEBUG="${TU_DEBUG:-noconform}" \
+      MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}" \
+      MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}" \
+      ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}" \
+      LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-0}" \
+      "$loader" --library-path "$rpath" "$rootfs/usr/bin/eglinfo" -B 2>&1 || true)"
+    renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL ES profile renderer:[[:space:]]*//p' | head -1)"
+    if [[ -z $renderer ]]; then
+      renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL core profile renderer:[[:space:]]*//p' | head -1)"
+    fi
+  fi
+  if [[ -z $renderer && -x "$rootfs/usr/bin/vulkaninfo" ]]; then
+    out="$(env -u LD_LIBRARY_PATH -u LD_PRELOAD \
+      XDG_RUNTIME_DIR="$runtime_dir" \
+      VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" \
+      TU_DEBUG="${TU_DEBUG:-noconform}" \
+      "$loader" --library-path "$rpath" "$rootfs/usr/bin/vulkaninfo" --summary 2>&1 || true)"
+    renderer="$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*deviceName[[:space:]]*=[[:space:]]*//p' | head -1)"
+    [[ -n $renderer ]] && renderer="Vulkan: $renderer"
+  fi
+
+  if [[ -n $renderer ]]; then
+    printf 'GL_RENDERER: %s\n' "$renderer"
+  else
+    printf 'GL_RENDERER: unavailable (eglinfo/vulkaninfo probe failed)\n'
+  fi
+
+  if [[ $kgsl == yes && -n $renderer ]]; then
+    case "$renderer" in
+      *llvmpipe*|*swrast*|*softpipe*)
+        printf 'WARNING: KGSL is present but the renderer is software (%s)\n' "$renderer" >&2
+        printf '  reason: no KGSL-capable Turnip, or Zink failed to initialize\n' >&2
+        printf '  repair: bash setup.sh --from-profile (or reinstall the KGSL Turnip)\n' >&2
+        ((check == 1)) && return 1
+        ;;
+      *)
+        printf 'HWA: hardware rendering active (%s)\n' "$renderer"
+        ;;
+    esac
+  elif [[ $kgsl == yes && $driver_kgsl == no ]]; then
+    printf 'WARNING: KGSL is present but the selected ICD has no KGSL support\n' >&2
+    ((check == 1)) && return 1
+  fi
+  return 0
+}
+
+case "${1:-}" in
+  --gpu-probe)
+    shift
+    run_gpu_probe "$@"
+    exit $?
+    ;;
+  --help|-h)
+    cat <<'EOF'
+Usage: mango-termux [--restart] [--gpu-probe [--check]] [mango options...]
+
+  --restart          Replace a running MangoWM session.
+  --gpu-probe        Print the detected GPU, ICD and real GL renderer.
+  --gpu-probe --check
+                     Return non-zero when KGSL is present but software
+                     rendering would be used.
+
+Environment overrides: MANGO_TERMUX_RENDERER, MANGO_X11_DISPLAY,
+MANGO_BACKEND, MANGO_XWAYLAND_GLAMOR.
+EOF
+    exit 0
+    ;;
+esac
+
+if [[ -n $prefix_warning ]]; then
+  echo "warning: $prefix_warning" >&2
+fi
+
 # Noctalia and other launchers resolve $TERMINAL first.  Prefer the clean
 # native wrapper (it routes through noctalia-exec and prefers Wayland-native
 # foot), then the terminals shipped by Termux.
 if [[ -z ${TERMINAL:-} ]]; then
-  if [[ -x $prefix/bin/noctalia-terminal ]]; then
+  if [[ -x $prefix/libexec/mango-termux/noctalia-terminal ]]; then
+    TERMINAL=$prefix/libexec/mango-termux/noctalia-terminal
+  elif [[ -x $prefix/bin/noctalia-terminal ]]; then
     TERMINAL=$prefix/bin/noctalia-terminal
   else
     for candidate in foot kitty ghostty alacritty wezterm xterm; do
@@ -353,6 +537,8 @@ persist_session_env() {
       XCURSOR_SIZE \
       MANGO_TERMUX_RENDERER \
       MANGO_TERMUX_GPU \
+      MANGO_SETUP_X11_BACKEND \
+      MANGO_SETUP_DRIVER \
       MANGO_GPU_MODEL \
       MANGO_LOW_END_GPU \
       MANGO_NO_DMABUF \
@@ -500,7 +686,7 @@ kill_leftover_termux_x11() {
   local display="${1:-:0}"
   local pid
   pid="$(ps -eo pid=,args= 2>/dev/null |
-    grep -E "termux-x11[[:space:]]+${display}([[:space:]]|$)" |
+    grep -E "(termux-x11|termux-x11-extra)[[:space:]]+${display}([[:space:]]|$)" |
     awk '{print $1}' | head -1)"
   [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
   kill "$pid" 2>/dev/null || true
@@ -537,77 +723,7 @@ find_running_mango() {
 backend="${MANGO_BACKEND:-x11}"
 export WLR_BACKENDS="${WLR_BACKENDS:-$backend}"
 
-# Integration stamp: skip the full Termux integration scan when its inputs are
-# unchanged. Keyed on mtime+size of the helpers and mics.conf, plus the mtime of
-# the applications directory.
-integration_stamp="$prefix/tmp/mango-integrate.stamp"
-
-integrate_fingerprint() {
-  local f meta
-  if ! command -v stat >/dev/null 2>&1; then
-    return 1
-  fi
-  for f in \
-    "$prefix/bin/mango-integrate" \
-    "$prefix/bin/mango-noctalia" \
-    "$prefix/bin/mango-firefox" \
-    "$HOME/.config/mango/mics.conf"; do
-    if [[ -e "$f" ]]; then
-      meta="$(stat -c '%Y:%s' "$f" 2>/dev/null || true)"
-      printf '%s %s\n' "$f" "${meta:-?}"
-    else
-      printf '%s missing\n' "$f"
-    fi
-  done
-  if [[ -d "$prefix/share/applications" ]]; then
-    meta="$(stat -c '%Y' "$prefix/share/applications" 2>/dev/null || true)"
-    printf '%s %s\n' "$prefix/share/applications" "${meta:-?}"
-  else
-    printf '%s missing\n' "$prefix/share/applications"
-  fi
-}
-
-# Refresh Termux integration helpers non-fatally. mango-integrate also
-# installs/migrates the native Noctalia launcher; Noctalia runs directly in
-# Termux and never needs proot or a host bridge. Called only for a new session,
-# and skipped when the stamp matches unchanged inputs or integrations are off.
-run_integration() {
-  local integrate current stored
-  integrate=""
-  if [[ -x "$prefix/bin/mango-integrate" ]]; then
-    integrate="$prefix/bin/mango-integrate"
-  elif [[ -x "$script_dir/termux-compat/mango-integrate" ]]; then
-    integrate="$script_dir/termux-compat/mango-integrate"
-  fi
-  [[ -n "$integrate" ]] || return 0
-  if [[ "${MANGO_SKIP_INTEGRATIONS:-0}" == "1" ]]; then
-    return 0
-  fi
-
-  current="$(integrate_fingerprint 2>/dev/null || true)"
-  stored=""
-  if [[ -r "$integration_stamp" ]]; then
-    stored="$(tr -d '\0' <"$integration_stamp" 2>/dev/null || true)"
-  fi
-  if [[ -n "$current" && "$current" == "$stored" ]]; then
-    return 0
-  fi
-
-  if [[ -x "$prefix/bin/mango-noctalia" ]]; then
-    echo "Refreshing Termux integrations (native Noctalia, no proot) ..." >&2
-  fi
-  if ! "$integrate" --quiet; then
-    echo "warning: $integrate failed; continuing with existing integration." >&2
-    return 0
-  fi
-
-  current="$(integrate_fingerprint 2>/dev/null || true)"
-  if [[ -n "$current" ]]; then
-    mkdir -p "$prefix/tmp" 2>/dev/null || true
-    printf '%s\n' "$current" >"$integration_stamp" 2>/dev/null || true
-  fi
-}
-
+# Desktop integrations are applied by setup.sh, not on every session start.
 # Reuse a compositor that survived the Termux app restart instead of starting
 # a second instance on the same X display.
 if ipc="$(find_running_mango)"; then
@@ -664,10 +780,6 @@ if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
   : >"$prefix/tmp/mango-session.log" 2>/dev/null || true
 fi
 
-# Integrate before starting a new session. On --restart this runs after the old
-# compositor has exited; an already-running mango returns above.
-run_integration || true
-
 display="${MANGO_X11_DISPLAY:-${DISPLAY:-:0}}"
 export DISPLAY="$display"
 num="${display#:}"
@@ -691,10 +803,10 @@ fi
 # after the Termux app restarts: a socket may exist with no server behind it,
 # and the process may live outside the current ps namespace.
 x11_connected() {
-  if command -v mango-x11-check >/dev/null 2>&1; then
-    timeout 3 mango-x11-check >/dev/null 2>&1
-  elif [[ -x "$script_dir/build/mango-x11-check" ]]; then
-    timeout 3 "$script_dir/build/mango-x11-check" >/dev/null 2>&1
+  if [[ -x "$prefix/libexec/mango-termux/x11-check" ]]; then
+    timeout 3 "$prefix/libexec/mango-termux/x11-check" >/dev/null 2>&1
+  elif [[ -x "$script_dir/build/x11-check" ]]; then
+    timeout 3 "$script_dir/build/x11-check" >/dev/null 2>&1
   else
     [[ -S "$sock" ]]
   fi
@@ -702,7 +814,7 @@ x11_connected() {
 
 x11_server_alive() {
   ps -eo args= 2>/dev/null |
-    grep -qE "termux-x11 .*${display}([[:space:]]|$)"
+    grep -qE "(termux-x11|termux-x11-extra) .*${display}([[:space:]]|$)"
 }
 
 # Termux:X11 delivers touch input as absolute coordinates in its other modes,
@@ -715,7 +827,7 @@ x11_server_alive() {
 # only affects physical mice, and the extra-keys bar must keep its own config.
 apply_termux_x11_input_prefs() {
   [[ "$backend" == "x11" ]] || return 0
-  command -v termux-x11-preference >/dev/null 2>&1 || return 0
+  command -v "$x11_preference_command" >/dev/null 2>&1 || return 0
   local prefs="${MANGO_X11_INPUT_PREFS-touchMode:1}"
   # Reduce X11 display resolution to 1808x813 to reduce SHM swapchain pressure
   # on Termux:X11 (which uses SHM buffers instead of DRI3). Lower resolution
@@ -723,15 +835,15 @@ apply_termux_x11_input_prefs() {
   local res_prefs="displayResolutionMode:exact displayResolutionExact:1808x813"
   [[ -n "$prefs" ]] && prefs="$prefs $res_prefs" || prefs="$res_prefs"
   # shellcheck disable=SC2086
-  if termux-x11-preference $prefs >/dev/null 2>&1; then
-    echo "Applied Termux:X11 preferences: $prefs" >&2
+  if "$x11_preference_command" $prefs >/dev/null 2>&1; then
+    echo "Applied $x11_backend preferences: $prefs" >&2
   fi
   return 0
 }
 
 start_termux_x11() {
-  if ! command -v termux-x11 >/dev/null 2>&1; then
-    echo "termux-x11 not found. Install the X11 server:" >&2
+  if ! command -v "$x11_command" >/dev/null 2>&1; then
+    echo "$x11_command not found. Install the X11 server:" >&2
     echo "  apt install x11-repo && apt update && apt install termux-x11-nightly" >&2
     return 1
   fi
@@ -759,7 +871,7 @@ start_termux_x11() {
     -u SDL_VIDEODRIVER \
     -u ELECTRON_OZONE_PLATFORM_HINT \
     -u SHELL \
-    termux-x11 "$display" -ac -noreset >>"$x11_log" 2>&1 &
+    "$x11_command" "$display" -ac -noreset >>"$x11_log" 2>&1 &
 
   # Immediately bring Termux:X11 activity to foreground (fast native cmd, fallback to am)
   cmd activity start-activity --user 0 -n com.termux.x11/.MainActivity >/dev/null 2>&1 \
@@ -870,14 +982,14 @@ fi
 persist_session_env
 
 if [[ -n "$MANGO_GPU_MODEL" ]]; then
-  printf 'mango: GPU=%s KGSL=%s low-end=%s renderer=%s\n' \
+  printf 'mango: GPU=%s KGSL=%s low-end=%s renderer=%s X11=%s\n' \
     "$MANGO_GPU_MODEL" \
     "$([[ -e /dev/kgsl-3d0 ]] && echo yes || echo no)" \
-    "$MANGO_LOW_END_GPU" "$renderer" >&2
+    "$MANGO_LOW_END_GPU" "$renderer" "$x11_backend" >&2
 fi
 if [[ -e /dev/kgsl-3d0 && "$renderer" == "turnip" && -z "${kgsl_root:-}" ]]; then
   printf 'mango: warning: /dev/kgsl-3d0 is present but the KGSL Mesa stack is missing\n' >&2
-  printf '  install it with: %s/termux-compat/install-freedreno-kgsl.sh\n' "$script_dir" >&2
+  printf '  reinstall the driver with: bash %s/setup.sh --from-profile\n' "$script_dir" >&2
 fi
 
 # Function to stream mango logs live to terminal while writing to log file

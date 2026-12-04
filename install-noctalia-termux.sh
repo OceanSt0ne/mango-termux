@@ -25,9 +25,10 @@ Usage:
 
 Options:
   --rootfs PATH       Use this rootfs instead of auto-detecting one
-  --force             Rebuild the private runtime and replace both launchers
+  --force             Rebuild the private runtime and replace the launcher
   --check             Read-only validation; no files are created or changed
-  --no-integrate      Do not run mango-integrate
+  --no-integrate      Accepted for compatibility; desktop integration is
+                      handled by setup.sh
   --bootstrap-rootfs  Install the menci/archlinuxarm image and Noctalia with
                       proot-distro when no usable rootfs exists (requires
                       network). This is the default when no rootfs is found.
@@ -979,7 +980,7 @@ require_graphics_stack() {
     warn "graphics stack is incomplete: ${missing[*]}"
     warn "  Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast mesa-zink vulkan-tools"
     warn "  rootfs: proot-distro login archlinuxarm -- pacman -S mesa vulkan-freedreno vulkan-swrast vulkan-tools"
-    warn "  continuing; run 'mango-gpu-probe --check' after fixing the packages"
+    warn "  continuing; run 'mango-termux --gpu-probe --check' after fixing the packages"
   fi
   if kgsl_present; then
     if find_kgsl_turnip >/dev/null 2>&1; then
@@ -1464,7 +1465,7 @@ export MESA_VK_WSI_PRESENT_MODE ZINK_DESCRIPTORS
 export LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT
 if [[ -e /dev/kgsl-3d0 && ${NOCTALIA_HWA:-0} != 1 ]]; then
   printf 'warning: /dev/kgsl-3d0 is present but HWA is not active\n' >&2
-  printf '  run: mango-gpu-probe --check (see the reason above)\n' >&2
+  printf '  run: mango-termux --gpu-probe --check (see the reason above)\n' >&2
 fi
 if [[ ${NOCTALIA_EGL_DEBUG:-0} == 1 ]]; then
   export EGL_LOG_LEVEL=debug
@@ -1566,10 +1567,8 @@ if [[ ${1:-} == "--diagnose" ]]; then
     "${NOCTALIA_GPU_MODEL:-unknown}" "${NOCTALIA_KGSL:-0}" \
     "${NOCTALIA_LOW_END_GPU:-0}" "${NOCTALIA_HWA:-0}" \
     "${NOCTALIA_DRIVER_KGSL:-0}" >&2
-  if [[ -x "$PREFIX/libexec/mango-termux/gpu-probe" ]]; then
-    "$PREFIX/libexec/mango-termux/gpu-probe" || true
-  elif command -v mango-gpu-probe >/dev/null 2>&1; then
-    mango-gpu-probe || true
+  if command -v mango-termux >/dev/null 2>&1; then
+    mango-termux --gpu-probe || true
   fi
   exit 0
 fi
@@ -1721,7 +1720,7 @@ show_egl_diagnostics() {
   if [[ -e /dev/kgsl-3d0 && ${NOCTALIA_HWA:-0} != 1 ]]; then
     printf '  WARNING: /dev/kgsl-3d0 is present but HWA is not active\n' >&2
     printf '    reason: no KGSL-capable Turnip or Zink initialization failed\n' >&2
-    printf '    run: mango-gpu-probe --check\n' >&2
+    printf '    run: mango-termux --gpu-probe --check\n' >&2
   fi
   printf '  repair: install-noctalia-termux.sh --force --no-integrate\n' >&2
   printf '  or: termux-compat/install-egl-kopper.sh "%s" --force\n' "${NOCTALIA_ROOTFS:-}" >&2
@@ -1832,9 +1831,8 @@ emit_noctalia_exec() {
 }
 
 install_launchers() {
-  local tmp bin_noctalia bin_mango bin_exec bin_terminal
+  local tmp bin_noctalia bin_exec bin_terminal
   bin_noctalia="$PREFIX/bin/noctalia"
-  bin_mango="$PREFIX/bin/mango-noctalia"
   bin_exec="$PREFIX/bin/noctalia-exec"
   bin_terminal="$PREFIX/bin/noctalia-terminal"
 
@@ -1850,17 +1848,9 @@ install_launchers() {
     cp -a "$bin_noctalia" "$bin_noctalia.proot-bak" ||
       warn "cannot back up $bin_noctalia"
   fi
-  if [[ (-e $bin_mango || -L $bin_mango) &&
-        ! -e $bin_mango.mango-bak &&
-        ! -L $bin_mango.mango-bak ]] &&
-     ! cmp -s "$tmp" "$bin_mango"; then
-    cp -a "$bin_mango" "$bin_mango.mango-bak" ||
-      warn "cannot back up $bin_mango"
-  fi
 
   install -m 0755 "$tmp" "$bin_noctalia"
-  install -m 0755 "$tmp" "$bin_mango"
-  rm -f "$tmp"
+  rm -f "$PREFIX/bin/mango-noctalia" "$tmp"
   emit_noctalia_exec "$bin_exec"
 
   local terminal_src="$self_dir/termux-compat/noctalia-terminal"
@@ -1869,23 +1859,15 @@ install_launchers() {
   fi
   install -m 0755 "$terminal_src" "$bin_terminal"
 
-  cmp -s "$bin_noctalia" "$bin_mango" ||
-    die "installed Noctalia launchers differ: $bin_noctalia $bin_mango"
   info "installed launcher: $bin_noctalia"
-  info "installed launcher: $bin_mango"
   info "installed child wrapper: $bin_exec"
   info "installed terminal wrapper: $bin_terminal"
 }
 
+# The GPU/ICD probe lives in mango-termux --gpu-probe now; the standalone
+# gpu-probe helper is not installed as a user command.
 install_gpu_probe() {
-  local src="$self_dir/termux-compat/gpu-probe"
-  local dst="$priv_dir/gpu-probe"
-  local link="$PREFIX/bin/mango-gpu-probe"
-  [[ -f $src ]] || { warn "gpu-probe missing: $src"; return 0; }
-  mkdir -p "$priv_dir" "$PREFIX/bin"
-  install -m 0755 "$src" "$dst"
-  ln -sfn "$dst" "$link"
-  info "installed GPU probe: $link"
+  return 0
 }
 
 # Idempotently point mango's TERMINAL at noctalia-terminal, even when env.conf
@@ -2409,18 +2391,10 @@ ensure_low_end_gpu_config() {
 }
 
 run_mango_integrate() {
-  local integrate=""
-  if [[ -x "$PREFIX/bin/mango-integrate" ]]; then
-    integrate="$PREFIX/bin/mango-integrate"
-  elif [[ -x "$self_dir/termux-compat/mango-integrate" ]]; then
-    integrate="$self_dir/termux-compat/mango-integrate"
-  fi
-  if [[ -z $integrate ]]; then
-    return 0
-  fi
-  if ! "$integrate" --quiet; then
-    warn "mango-integrate failed; continuing"
-  fi
+  # Desktop integration is applied by setup.sh; the Noctalia installer only
+  # installs the native Noctalia runtime here.
+  info "desktop integration is applied by setup.sh (run: bash setup.sh)"
+  return 0
 }
 
 check_pass() {
@@ -2574,10 +2548,10 @@ run_check() {
       check_fail "runtime env reports no hardware acceleration (KGSL is present)"
     fi
   fi
-  if [[ -x "$priv_dir/gpu-probe" ]]; then
+  if command -v mango-termux >/dev/null 2>&1; then
     local probe_out
     probe_out="$(mktemp "$TMPDIR/.gpu-probe.XXXXXX" 2>/dev/null || printf '%s\n' "$TMPDIR/.gpu-probe.out")"
-    if "$priv_dir/gpu-probe" --check >"$probe_out" 2>&1; then
+    if mango-termux --gpu-probe --check >"$probe_out" 2>&1; then
       check_pass "GPU probe: $(sed -n 's/^GL_RENDERER:[[:space:]]*//p' "$probe_out" | head -1)"
     else
       check_fail "GPU probe: $(sed -n 's/^GL_RENDERER:[[:space:]]*//p' "$probe_out" | head -1)"
@@ -2585,7 +2559,7 @@ run_check() {
     fi
     rm -f "$probe_out"
   else
-    info "GPU probe not installed yet (mango-gpu-probe)"
+    info "GPU probe not installed yet (mango-termux --gpu-probe)"
   fi
   for entry in \
     "$ROOTFS/usr/lib/libvulkan_freedreno.so" \
@@ -2702,21 +2676,6 @@ run_check() {
     check_fail "launcher missing, not a regular file, or not executable: $PREFIX/bin/noctalia"
   fi
 
-  if [[ -f $PREFIX/bin/mango-noctalia && ! -L $PREFIX/bin/mango-noctalia &&
-        -x $PREFIX/bin/mango-noctalia ]]; then
-    check_pass "launcher executable: $PREFIX/bin/mango-noctalia"
-  else
-    check_fail "launcher missing, not a regular file, or not executable: $PREFIX/bin/mango-noctalia"
-  fi
-
-  if [[ -f $PREFIX/bin/noctalia && ! -L $PREFIX/bin/noctalia &&
-        -f $PREFIX/bin/mango-noctalia && ! -L $PREFIX/bin/mango-noctalia ]] &&
-     cmp -s "$PREFIX/bin/noctalia" "$PREFIX/bin/mango-noctalia"; then
-    check_pass "launchers are byte-identical"
-  else
-    check_fail "launchers are not byte-identical"
-  fi
-
   if [[ -x $PREFIX/bin/noctalia-exec ]]; then
     check_pass "child wrapper executable: $PREFIX/bin/noctalia-exec"
   else
@@ -2743,7 +2702,7 @@ run_check() {
      grep -qxF 'env=TERMINAL,noctalia-terminal' "$HOME/.config/mango/env.conf"; then
     check_pass "TERMINAL env: noctalia-terminal"
   else
-    check_fail "TERMINAL env missing: $HOME/.config/mango/env.conf (rerun mango-integrate)"
+    check_fail "TERMINAL env missing: $HOME/.config/mango/env.conf (run: bash setup.sh)"
   fi
 
   if [[ -f $PREFIX/bin/noctalia ]] &&
@@ -2768,14 +2727,6 @@ run_check() {
     check_pass "launcher sources precomputed runtime env"
   else
     check_fail "launcher does not use precomputed runtime env"
-  fi
-
-  if [[ -x $PREFIX/bin/mango-integrate ]]; then
-    if "$PREFIX/bin/mango-integrate" --check >/dev/null 2>&1; then
-      check_pass "mango-integrate --check"
-    else
-      check_fail "mango-integrate --check"
-    fi
   fi
 
   if ((${#missing[@]})); then

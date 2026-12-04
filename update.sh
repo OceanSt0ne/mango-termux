@@ -1,0 +1,114 @@
+#!/data/data/com.termux/files/usr/bin/bash
+#
+# update.sh - pull the latest mango-termux changes and rebuild/install.
+#
+#   bash update.sh          pull + rebuild + reinstall mango-termux
+#   bash update.sh --no-deps skip system package updates
+set -euo pipefail
+
+self_path="$0"
+if command -v readlink >/dev/null 2>&1; then
+  self_path="$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")"
+fi
+self_dir="$(cd "$(dirname "$self_path")" && pwd)"
+
+# Always operate inside the repository directory so git/meson paths are stable.
+cd "$self_dir" || die "cannot cd to $self_dir"
+
+: "${PREFIX:=/data/data/com.termux/files/usr}"
+if [[ -z ${HOME:-} ]]; then
+  HOME="$(dirname "$PREFIX")/home"
+fi
+export PREFIX HOME
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+warn() {
+  printf 'warning: %s\n' "$*" >&2
+}
+
+info() {
+  printf '%s\n' "$*"
+}
+
+skip_deps=0
+while (($#)); do
+  case "$1" in
+    --no-deps) skip_deps=1 ;;
+    -h|--help)
+      cat <<'EOF'
+Update mango-termux from git and rebuild.
+
+Usage:
+  bash update.sh [--no-deps]
+
+Options:
+  --no-deps   Skip system package updates (offline / local changes only).
+EOF
+      exit 0
+      ;;
+    *)
+      echo "unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+[[ -n $branch ]] || die "not a git repository: $self_dir"
+
+# Warn about uncommitted local changes before resetting.
+if ! git diff --quiet || ! git diff --cached --quiet ||
+   [[ -n "$(git ls-files --others --exclude-standard 2>/dev/null)" ]]; then
+  warn "uncommitted local changes detected in $self_dir"
+  info "  this update will reset tracked files to origin/$branch"
+  info "  untracked files are left untouched"
+  info "  commit or stash your changes first if you want to keep them"
+fi
+
+info "==> Fetching latest changes from origin"
+git fetch --all || warn "git fetch failed; trying local history only"
+
+if ! git rev-parse --verify "origin/$branch" >/dev/null 2>&1; then
+  warn "no remote branch origin/$branch; falling back to git pull --ff-only"
+  git pull --ff-only || die "could not update $branch from remote"
+else
+  info "==> Resetting $branch to origin/$branch"
+  git reset --hard "origin/$branch" || die "git reset --hard origin/$branch failed"
+fi
+
+info "==> Rebuilding MangoWM"
+if [[ -x ./build-termux.sh ]]; then
+  # Build without integrations; setup.sh (run below) applies desktop
+  # integrations and Noctalia based on the saved profile.
+  MANGO_SKIP_INTEGRATIONS=1 bash ./build-termux.sh || die "build-termux.sh failed"
+else
+  die "build-termux.sh not found in $self_dir"
+fi
+
+# Reinstall the mango-termux launcher from the freshly built tree.
+if command -v meson >/dev/null 2>&1 && [[ -f build/build.ninja ]]; then
+  meson install -C build || die "meson install failed"
+fi
+
+# Reapply the saved installation profile (Noctalia, integrations, driver).
+profile="$PREFIX/etc/mango-termux/setup.conf"
+if [[ -r $profile ]]; then
+  info "==> Reapplying saved installation profile"
+  bash ./setup.sh --from-profile --with-deps || \
+    warn "profile reapplication had issues; mango-termux is still updated"
+elif ((!skip_deps)); then
+  info "==> Running setup.sh to finalize the installation"
+  bash ./setup.sh --yes || warn "setup.sh had issues; mango-termux is still updated"
+else
+  info "==> Skipping setup.sh (--no-deps); rerun: bash setup.sh"
+fi
+
+info ""
+info "Update complete."
+info "Start the session with:"
+info "  mango-termux"

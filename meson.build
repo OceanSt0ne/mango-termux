@@ -316,9 +316,11 @@ install_data(
 if get_option('termux')
   # Small connectivity probe used by run-mango.sh to tell a live Termux:X11
   # server from a stale socket left behind after the Termux app restarts.
-  executable('mango-x11-check', 'termux/x11-check.c',
+  # It is an internal helper, not a user-facing mango-* command.
+  executable('x11-check', 'termux/x11-check.c',
     dependencies : [xcb],
     install : true,
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
     c_args : [
       '-g',
       '-O2',
@@ -326,25 +328,11 @@ if get_option('termux')
     ],
   )
 
-  # Install the launcher into $PATH so it can be used from any shell after
-  # re-entering Termux: `mango-termux`.
+  # Install the one user-facing launcher into $PATH so it can be used from any
+  # shell after re-entering Termux: `mango-termux`.
   install_data('run-mango.sh',
     install_dir : get_option('bindir'),
     rename : 'mango-termux',
-    install_mode : 'rwxr-xr-x',
-  )
-
-  # Termux integration helpers. These are installed unconditionally; the
-  # optional components they touch (Firefox, native Noctalia, GPU stack) are
-  # detected and handled at runtime by mango-integrate.
-  install_data(
-    'termux-compat/mango-noctalia',
-    'termux-compat/noctalia-exec',
-    'termux-compat/noctalia-terminal',
-    'termux-compat/mango-firefox',
-    'termux-compat/mango-gpu-run',
-    'termux-compat/mango-integrate',
-    install_dir : get_option('bindir'),
     install_mode : 'rwxr-xr-x',
   )
 endif
