@@ -156,11 +156,11 @@ if [[ -n "$system_egl" && -n "$system_gles" ]]; then
 
   for lib in "$priv_dir/mango" "$priv_dir/libwlroots-0.20.so" \
              "$priv_dir/libscenefx-0.5.so"; do
-    patchelf --replace-needed libEGL.so.1 "$system_egl" "$lib" \
+    env -u LD_LIBRARY_PATH patchelf --replace-needed libEGL.so.1 "$system_egl" "$lib" \
       2>/dev/null || true
-    patchelf --replace-needed libGLESv2.so.2 "$system_gles" "$lib" \
+    env -u LD_LIBRARY_PATH patchelf --replace-needed libGLESv2.so.2 "$system_gles" "$lib" \
       2>/dev/null || true
-    patchelf --set-rpath "$priv_dir:$PREFIX/lib" "$lib"
+    env -u LD_LIBRARY_PATH patchelf --set-rpath "$priv_dir:$PREFIX/lib" "$lib"
   done
 else
   echo "Android system EGL/GLES not found; GPU effects unavailable."

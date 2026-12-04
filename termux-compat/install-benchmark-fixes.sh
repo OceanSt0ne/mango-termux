@@ -34,7 +34,7 @@ patch_native_glmark2() {
 	}
 	[[ -e "$bin.orig" ]] || cp -a "$bin" "$bin.orig"
 	if readelf -d "$bin" 2>/dev/null | grep -q 'Shared library: \[libjpeg\.so\]'; then
-		patchelf --replace-needed libjpeg.so libjpeg.so.8 "$bin"
+		env -u LD_LIBRARY_PATH patchelf --replace-needed libjpeg.so libjpeg.so.8 "$bin"
 		echo "patched $(basename "$bin"): libjpeg.so -> libjpeg.so.8"
 	fi
 }
@@ -143,7 +143,7 @@ EOF
 	local real="$GLIBC_BIN/vkmark.real"
 	[[ -x "$real" ]] || die "missing $real"
 	if readelf -d "$real" 2>/dev/null | grep -q 'Shared library: \[libassimp\.so\.5\]'; then
-		patchelf --replace-needed libassimp.so.5 libassimp.so.6 "$real"
+		env -u LD_LIBRARY_PATH patchelf --replace-needed libassimp.so.5 libassimp.so.6 "$real"
 		echo "patched vkmark: libassimp.so.5 -> libassimp.so.6"
 	fi
 }

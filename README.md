@@ -423,20 +423,44 @@ Noctalia becomes black or transparent.
   `$PREFIX/libexec/mango-termux/rootfs-libs/libEGL_mesa.so.0` and points
   `NOCTALIA_EGL_MANIFEST`/`__EGL_VENDOR_LIBRARY_FILENAMES` at the private manifest, so the glibc
   process never loads an unpatched rootfs or stock `libEGL_mesa`.
-- It copies the glibc `libvulkan_freedreno.so`/`libvulkan_lvp.so` into `rootfs-libs` and writes
-  private `vulkan/icd.d` manifests. `VK_ICD_FILENAMES`/`VK_DRIVER_FILES` point there, never to
-  `$PREFIX/share/vulkan/icd.d` (Bionic); `LIBGL_DRIVERS_PATH`/`GBM_BACKENDS_PATH` point to the
-  private `rootfs-libs/dri`/`rootfs-libs/gbm`.
-- If no Turnip ICD is present, the wrapper selects the private `lvp_icd` with
-  `LIBGL_ALWAYS_SOFTWARE=1` and a warning. The installer best-effort installs `vulkan-swrast` in the
-  rootfs (`NOCTALIA_SKIP_ROOTFS_PACKAGES=1` skips it). On an EGL failure it prints the private libEGL,
-  manifest, ICD JSON/target `.so`, and repair commands; `NOCTALIA_EGL_DEBUG=1` adds Mesa EGL debug.
+- The installer copies a **KGSL-capable** glibc `libvulkan_freedreno.so` and `libvulkan_lvp.so`
+  into `rootfs-libs` and writes private `vulkan/icd.d` manifests. `VK_ICD_FILENAMES`/`VK_DRIVER_FILES`
+  point there, never to `$PREFIX/share/vulkan/icd.d` (Bionic); `LIBGL_DRIVERS_PATH`/
+  `GBM_BACKENDS_PATH` point to the private `rootfs-libs/dri`/`rootfs-libs/gbm`.
+- Driver selection on `/dev/kgsl-3d0`: prefer
+  `$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so`, then the rootfs driver, then build one
+  with `termux-compat/build-arch-turnip.sh` (`-Dfreedreno-kmds=msm,kgsl`,
+  `NOCTALIA_SKIP_KGSL_BUILD=1` skips). A DRM-only rootfs Turnip is never used silently on a KGSL
+  device; the selected file is copied over any symlink, `RPATH`/`RUNPATH` is patched with
+  `env -u LD_LIBRARY_PATH patchelf`, and the private ICD is rewritten to the copy.
+- If no KGSL-capable Turnip exists, the wrapper selects the private `lvp_icd` with
+  `LIBGL_ALWAYS_SOFTWARE=1` and a loud warning; `NOCTALIA_HWA=0`, `NOCTALIA_KGSL=1`, and
+  `NOCTALIA_DRIVER_KGSL=0` expose the degradation. The installer best-effort installs
+  `vulkan-swrast` in the rootfs (`NOCTALIA_SKIP_ROOTFS_PACKAGES=1` skips it). On an EGL failure it
+  prints the private libEGL, manifest, ICD JSON/target `.so`, and repair commands;
+  `NOCTALIA_EGL_DEBUG=1` adds Mesa EGL debug.
+- Termux packages are installed automatically: `apt update`, `x11-repo`/`tur-repo`, then `mesa`,
+  `mesa-vulkan-icd-freedreno`, `mesa-vulkan-icd-swrast`, and `vulkan-tools`
+  (`NOCTALIA_SKIP_DEPS=1` skips). `mesa-zink` is skipped by default because it conflicts with `mesa`
+  and points `zink_dri.so` at `kms_swrast`; force it with `NOCTALIA_USE_MESA_ZINK=1` only where it
+  does not replace `mesa`. The rootfs gets
+  `pacman -Sy --noconfirm --needed mesa vulkan-freedreno vulkan-swrast vulkan-tools` plus
+  `mesa-utils` (`NOCTALIA_SKIP_ROOTFS_PACKAGES=1` skips).
 - Kopper's native Vulkan WSI path crashes on KGSL Turnip (`SIGBUS` in
   `vkCreateWaylandSurfaceKHR`/`vkCreateSwapchainKHR`). `MESA_VK_WSI_DEBUG=sw` selects Mesa's software
   WSI *presentation* path: rendering stays on Zink/Turnip on the GPU, and only the final image is
   copied to `wl_shm`. It does not enable `llvmpipe`/`softpipe`.
 - `runtime.env` sets `MESA_LOADER_DRIVER_OVERRIDE=zink`, `GALLIUM_DRIVER=zink`,
-  `TU_DEBUG=noconform,sysmem`, `LIBGL_ALWAYS_SOFTWARE=0`, and `MESA_VK_WSI_DEBUG=sw`.
+  `TU_DEBUG=noconform` on Adreno 6xx/5xx/4xx and `TU_DEBUG=noconform,sysmem` on Adreno 7xx,
+  `MESA_VK_WSI_PRESENT_MODE=fifo` (`NOCTALIA_PRESENT_MODE=mailbox` overrides), `LIBGL_ALWAYS_SOFTWARE=0`,
+  and `MESA_VK_WSI_DEBUG=sw`. `NOCTALIA_TU_DEBUG` overrides `TU_DEBUG`.
+- On Adreno 4xx/5xx/6xx (including Adreno 610) the installer writes
+  `~/.config/mango/low-end-gpu.conf` with `blur=0`, `blur_layer=0`, `blur_optimized=1`, and a single
+  blur pass, then appends `source_optional=./low-end-gpu.conf` to `config.conf`
+  (`NOCTALIA_SKIP_GPU_TUNING=1` opts out; `NOCTALIA_GPU_MODEL=Adreno610` forces the low-end path).
+- `mango-gpu-probe` prints the GPU model, KGSL state, ICD target, KGSL support, Mesa variables, and
+  the real `GL_RENDERER`; `mango-gpu-probe --check` exits nonzero when KGSL is present but the
+  renderer is software. `noctalia --diagnose` works without a running compositor and runs the probe.
 - The compositor itself uses the native bionic KGSL stack; `MANGO_NO_DMABUF=0` and
   `WLR_SHM_8BIT_ONLY=1` are compositor-session variables, not Noctalia variables.
 - The custom `wlroots-termux` fork is required for a stable output swapchain; see section 8.
@@ -522,12 +546,14 @@ The installer requires `glibc-runner` and exits with a `glibc-repo`/`glibc-runne
 - installs `noctalia-exec` and `noctalia-terminal`;
 - clears foreign IM/XKB variables and restores native XKB paths for children.
 
-Before rebuilding the private runtime, the installer checks that `mesa` provides
-`$PREFIX/lib/dri/zink_dri.so`, `mesa-vulkan-icd-freedreno` provides
-`$PREFIX/lib/libvulkan_freedreno.so`, and the rootfs provides `libEGL_mesa.so.0`. It then installs and
-verifies the patched `libEGL` marker (`mango-egl-kopper`). If the rootfs Turnip lacks KGSL support and
-the native glibc Turnip is absent, it warns you to run
-`termux-compat/build-arch-turnip.sh`; otherwise Noctalia may fall back to `llvmpipe`.
+Before rebuilding the private runtime, the installer auto-installs the Termux HWA packages (`mesa`,
+`mesa-vulkan-icd-freedreno`, `mesa-vulkan-icd-swrast`, `vulkan-tools`) and the rootfs packages
+(`mesa`, `vulkan-freedreno`, `vulkan-swrast`, `vulkan-tools`, `mesa-utils`). On `/dev/kgsl-3d0` it
+selects a KGSL-capable glibc Turnip, copies it over any symlink, and patches its RPATH. If neither the
+native nor rootfs driver supports KGSL, it builds one with `termux-compat/build-arch-turnip.sh`
+(`NOCTALIA_SKIP_KGSL_BUILD=1` skips). If no KGSL Turnip can be produced, it falls back to the private
+`lvp_icd` with a loud warning. It also installs and verifies the patched `libEGL` marker
+(`mango-egl-kopper`).
 
 ```bash
 ./install-noctalia-termux.sh
@@ -571,7 +597,11 @@ Helper scripts:
 - `termux-compat/install-freedreno-kgsl.sh` — private Mesa 27 KGSL stack.
 - `termux-compat/install-firefox-webgl.sh` — Firefox WebGL wrapper; supports `--check`; can be skipped with `MANGO_SKIP_FIREFOX_FIX=1`.
 - `termux-compat/install-benchmark-fixes.sh` — native glmark2 wrappers and glibc vkmark/assimp/Turnip fixes.
-- `termux-compat/build-arch-turnip.sh` — Arch rootfs Turnip build for vkmark; optional, benchmark-only, and not part of the normal runtime.
+- `termux-compat/build-arch-turnip.sh` — builds a KGSL-capable Turnip inside the Arch rootfs
+  (`-Dfreedreno-kmds=msm,kgsl`); the installer runs it automatically when `/dev/kgsl-3d0` is present
+  and no KGSL driver exists. Also used for vkmark.
+- `termux-compat/gpu-probe` — read-only GPU/ICD/renderer probe, installed as `mango-gpu-probe`;
+  `--check` exits nonzero when KGSL is present but the renderer is software.
 - `termux-compat/fix-mango-config.sh` — config key migration.
 - `termux-compat/install-egl-kopper.sh` — installs the patched rootfs `libEGL` for Noctalia
   (kopper/Zink presentation); idempotent, supports `--force`.
@@ -585,6 +615,7 @@ mango-integrate
 mango-integrate --check
 mango-integrate --no-firefox --quiet
 ./termux-compat/install-egl-kopper.sh "$NOCTALIA_ROOTFS"
+mango-gpu-probe --check
 apt install glmark2 libjpeg-turbo patchelf binutils
 ./termux-compat/install-benchmark-fixes.sh
 ./termux-compat/build-arch-turnip.sh
@@ -593,7 +624,7 @@ glmark2-es2
 grun --shell vkmark
 ```
 
-The benchmark group is optional. `build-arch-turnip.sh` is only for the Arch/PRoot benchmark environment and is not required for normal sessions.
+The benchmark group is optional. `build-arch-turnip.sh` also runs automatically from the installer when KGSL needs a driver, and `install-benchmark-fixes.sh` is not required for normal sessions.
 
 ## 10. Troubleshooting
 
@@ -631,12 +662,18 @@ Common issues:
   `glibc-runner` is already installed but the error persists, update this repository: the installer
   checks `$PREFIX/glibc/lib/ld-linux-aarch64.so.1` first and copies it to
   `$PREFIX/libexec/mango-termux/termux-glibc-libs/`.
-- `rootfs Turnip has no KGSL support`: run `termux-compat/build-arch-turnip.sh` (it builds Turnip with
-  `/dev/kgsl-3d0` support), or install the native glibc Turnip stack; otherwise Noctalia may be black
-  or use `llvmpipe`.
-- `rootfs Mesa EGL missing` or `graphics stack is incomplete`: install Termux Mesa/Turnip with
-  `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno`, and
-  Mesa in the rootfs with `proot-distro login archlinuxarm -- pacman -S mesa`.
+- `rootfs Turnip has no KGSL support` or `private Turnip lacks KGSL support`: run
+  `termux-compat/build-arch-turnip.sh` (it builds Turnip with `/dev/kgsl-3d0` support); the installer
+  normally does this automatically unless `NOCTALIA_SKIP_KGSL_BUILD=1`. Verify with
+  `strings "$PREFIX/libexec/mango-termux/rootfs-libs/libvulkan_freedreno.so" | grep kgsl`, then rerun
+  the installer. Otherwise Noctalia may be black or use `llvmpipe`.
+- `graphics stack is incomplete`: install Termux Mesa/Turnip with
+  `apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast mesa-zink vulkan-tools`
+  (the installer skips `mesa-zink` when it would replace `mesa`), and Mesa in the rootfs with
+  `proot-distro login archlinuxarm -- pacman -S mesa vulkan-freedreno vulkan-swrast vulkan-tools`.
+- `warning: /dev/kgsl-3d0 is present but HWA is not active` or `HWA: software rendering`: run
+  `mango-gpu-probe --check`, fix the KGSL Turnip, then rerun
+  `./install-noctalia-termux.sh --force --no-integrate`.
 - `fatal: could not locate library assets`: rerun `./install-noctalia-termux.sh`; verify that `$PREFIX/glibc/lib/assets` and `$PREFIX/glibc/share/noctalia/assets` point to `$ROOTFS/usr/share/noctalia/assets`. Noctalia 5.6 ignores `NOCTALIA_ASSETS_DIR` for this lookup.
 - `fatal: eglInitialize failed` or `eglGetDisplay failed`: the wrapper prints the private libEGL,
   EGL manifest, Vulkan ICD JSON/target `.so`, and repair commands. Verify that `NOCTALIA_EGL_LIB`

@@ -108,6 +108,27 @@ fi
 : "${XKB_DEFAULT_MODEL:=pc105}"
 export XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
 
+# Detect the Adreno model once and export it to the session. Adreno 610-class
+# parts need lighter effects and TU_DEBUG=noconform (without sysmem).
+detect_kgsl_gpu_model() {
+  local model=""
+  if [[ -r /sys/class/kgsl/kgsl-3d0/gpu_model ]]; then
+    model="$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${model//[[:space:]]/}"
+}
+MANGO_GPU_MODEL="${MANGO_GPU_MODEL:-$(detect_kgsl_gpu_model)}"
+export MANGO_GPU_MODEL
+case "$MANGO_GPU_MODEL" in
+  *Adreno4*|*Adreno5*|*Adreno6[0-2][0-9]*|*A4[0-9][0-9]*|*A5[0-9][0-9]*|*A6[0-2][0-9]*)
+    MANGO_LOW_END_GPU=1
+    ;;
+  *)
+    MANGO_LOW_END_GPU=0
+    ;;
+esac
+export MANGO_LOW_END_GPU
+
 priv_bin="$prefix/lib/mango-termux/mango"
 
 # Xwayland on Android: DRI3/DRM ioctls can abort the X socket with
@@ -244,6 +265,16 @@ if [[ "$renderer" == "turnip" || "$renderer" == "zink" ]]; then
       echo "warning: no Freedreno/KGSL Mesa or Vulkan ICD found; using stock Mesa." >&2
     fi
   fi
+  # Turnip tuning: Adreno 610/A6xx needs noconform; Adreno 7xx also benefits
+  # from sysmem to avoid the black-screen wl_shm path. These variables are
+  # inherited by the compositor's Zink context and by Vulkan clients.
+  if [[ "$MANGO_LOW_END_GPU" == "1" ]]; then
+    export TU_DEBUG="${TU_DEBUG:-noconform}"
+  else
+    export TU_DEBUG="${TU_DEBUG:-noconform,sysmem}"
+  fi
+  export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
+
   # Mesa Zink on top of the Freedreno Vulkan driver (Turnip). The private
   # Mesa 27 build supplies both Zink and the native KGSL driver; termux/zink.c
   # sets the Zink variables only while creating mango's own renderer and then
@@ -322,6 +353,8 @@ persist_session_env() {
       XCURSOR_SIZE \
       MANGO_TERMUX_RENDERER \
       MANGO_TERMUX_GPU \
+      MANGO_GPU_MODEL \
+      MANGO_LOW_END_GPU \
       MANGO_NO_DMABUF \
       WLR_SHM_8BIT_ONLY \
       LD_LIBRARY_PATH \
@@ -329,6 +362,9 @@ persist_session_env() {
       GBM_BACKENDS_PATH \
       MESA_LOADER_DRIVER_OVERRIDE \
       GALLIUM_DRIVER \
+      TU_DEBUG \
+      MESA_VK_WSI_DEBUG \
+      MESA_VK_WSI_PRESENT_MODE \
       __EGL_VENDOR_LIBRARY_FILENAMES \
       VK_DRIVER_FILES \
       VK_ICD_FILENAMES \
@@ -832,6 +868,17 @@ if [[ "$bin" == "$priv_bin" ]]; then
   unset LD_LIBRARY_PATH
 fi
 persist_session_env
+
+if [[ -n "$MANGO_GPU_MODEL" ]]; then
+  printf 'mango: GPU=%s KGSL=%s low-end=%s renderer=%s\n' \
+    "$MANGO_GPU_MODEL" \
+    "$([[ -e /dev/kgsl-3d0 ]] && echo yes || echo no)" \
+    "$MANGO_LOW_END_GPU" "$renderer" >&2
+fi
+if [[ -e /dev/kgsl-3d0 && "$renderer" == "turnip" && -z "${kgsl_root:-}" ]]; then
+  printf 'mango: warning: /dev/kgsl-3d0 is present but the KGSL Mesa stack is missing\n' >&2
+  printf '  install it with: %s/termux-compat/install-freedreno-kgsl.sh\n' "$script_dir" >&2
+fi
 
 # Function to stream mango logs live to terminal while writing to log file
 stream_mango_logs() {

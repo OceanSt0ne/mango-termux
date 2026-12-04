@@ -36,8 +36,21 @@ Options:
   -h, --help          Show this help
 
 Requirements: glibc-runner (apt install glibc-repo && apt update && apt install glibc-runner),
-a usable rootfs, and Termux Mesa/Turnip
-(apt install x11-repo tur-repo && apt update && apt install mesa mesa-vulkan-icd-freedreno).
+a usable rootfs, and Termux Mesa/Turnip. Missing Termux and rootfs HWA packages are installed
+automatically: mesa, mesa-vulkan-icd-freedreno, mesa-vulkan-icd-swrast, vulkan-tools,
+mesa-utils, vulkan-freedreno, vulkan-swrast. mesa-zink is skipped on current Termux because it
+conflicts with mesa and points zink_dri.so at software kms_swrast.
+
+Environment:
+  NOCTALIA_SKIP_DEPS=1             skip Termux package installation
+  NOCTALIA_SKIP_ROOTFS_PACKAGES=1  skip rootfs package installation
+  NOCTALIA_SKIP_KGSL_BUILD=1       do not auto-build a KGSL-capable Turnip
+  NOCTALIA_SKIP_GPU_TUNING=1       do not write ~/.config/mango/low-end-gpu.conf
+  NOCTALIA_USE_MESA_ZINK=1         allow mesa-zink when it does not replace mesa
+  NOCTALIA_GPU_MODEL=Adreno610     override the detected GPU model
+  NOCTALIA_PRESENT_MODE=mailbox    override MESA_VK_WSI_PRESENT_MODE (default fifo)
+  NOCTALIA_TU_DEBUG=...            override TU_DEBUG
+  NOCTALIA_EGL_DEBUG=1             Mesa EGL debug logging
 
 The rootfs is discovered from --rootfs, NOCTALIA_ROOTFS,
 $PREFIX/var/lib/proot-distro/installed-rootfs/*, then
@@ -156,6 +169,8 @@ runtime_libs=(
   "libzstd.so.1"
   "libffi.so.8"
   "libSPIRV-Tools.so"
+  "libSPIRV-Tools-opt.so"
+  "libSPIRV-Tools-shared.so"
   "libsensors.so.5"
   "libicuuc.so.*"
   "libicudata.so.*"
@@ -166,6 +181,7 @@ runtime_libs=(
   "libexpat.so.1"
   "libdrm.so.2"
   "libdisplay-info.so.2"
+  "libdisplay-info.so.3"
   "libudev.so.1"
   "libvulkan_freedreno.so"
 )
@@ -198,6 +214,74 @@ find_system_termux_loader() {
   return 1
 }
 
+# Read the Adreno model exposed by the Android KGSL driver (e.g. Adreno735).
+# NOCTALIA_GPU_MODEL overrides sysfs for testing and for devices without KGSL
+# sysfs (for example: NOCTALIA_GPU_MODEL=Adreno610).
+detect_gpu_model() {
+  local model=""
+  if [[ -n ${NOCTALIA_GPU_MODEL:-} ]]; then
+    printf '%s\n' "${NOCTALIA_GPU_MODEL//[[:space:]]/}"
+    return 0
+  fi
+  if [[ -r /sys/class/kgsl/kgsl-3d0/gpu_model ]]; then
+    model="$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${model//[[:space:]]/}"
+}
+
+kgsl_present() {
+  [[ -e /dev/kgsl-3d0 ]]
+}
+
+# Adreno 4xx/5xx/6xx parts are fill-rate limited; the multi-pass backdrop blur
+# is the most expensive effect in the default Mango/Noctalia configuration.
+gpu_is_low_end() {
+  local model="${1:-$(detect_gpu_model)}"
+  case "$model" in
+    *Adreno4*|*Adreno5*|*Adreno6[0-2][0-9]*|*A4[0-9][0-9]*|*A5[0-9][0-9]*|*A6[0-2][0-9]*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# A KGSL-capable Turnip has the Android ioctl backend compiled in. Arch's stock
+# vulkan-freedreno is DRM/MSM-only, so checking for /dev/kgsl-3d0 is the only
+# reliable way to tell the two builds apart.
+driver_supports_kgsl() {
+  local file="$1"
+  [[ -f $file ]] || return 1
+  grep -aq '/dev/kgsl-3d0' "$file" 2>/dev/null && return 0
+  command -v strings >/dev/null 2>&1 &&
+    strings "$file" 2>/dev/null | grep -q 'tu_knl_kgsl' && return 0
+  return 1
+}
+
+# Return the private glibc driver path referenced by an ICD manifest.
+icd_library_path() {
+  local manifest="$1" lib
+  [[ -f $manifest ]] || return 1
+  lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$manifest" | head -1)"
+  [[ -n $lib ]] || return 1
+  [[ $lib == /* ]] || lib="$(dirname "$manifest")/$lib"
+  printf '%s\n' "$lib"
+}
+
+# Return a KGSL-capable glibc Turnip from the known private locations.
+find_kgsl_turnip() {
+  local candidate
+  for candidate in \
+    "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" \
+    "$ROOTFS/usr/lib/libvulkan_freedreno.so"; do
+    if [[ -f $candidate ]] && driver_supports_kgsl "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 pkg_installed() {
   command -v dpkg >/dev/null 2>&1 && dpkg -s "$1" >/dev/null 2>&1
 }
@@ -207,9 +291,10 @@ apt_install() {
   apt install -y "$@"
 }
 
-# Install the Termux-side packages needed by the native Noctalia runtime. This
-# is intentionally best-effort: after it runs, the existing checks still report
-# exactly what is missing if the network or a repository is unavailable.
+# Install the Termux-side packages needed by the native Noctalia runtime and by
+# the hardware-accelerated Zink/Turnip stack. This is intentionally best-effort:
+# after it runs, the existing checks still report exactly what is missing if the
+# network or a repository is unavailable.
 ensure_termux_packages() {
   if [[ ${NOCTALIA_SKIP_DEPS:-0} == 1 ]]; then
     info "skipping Termux package installation (NOCTALIA_SKIP_DEPS=1)"
@@ -229,19 +314,41 @@ ensure_termux_packages() {
     apt update || warn "apt update failed"
   fi
 
+  # HWA packages requested by the Adreno/KGSL path. apt is idempotent, so ask
+  # for the whole set even when only one package is missing.
   local -a pkgs=()
+  local pkg
+  for pkg in mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast vulkan-tools; do
+    pkg_installed "$pkg" || pkgs+=("$pkg")
+  done
+  # `mesa` provides the real hardware Zink driver. The older `mesa-zink`
+  # package conflicts with it on current Termux and points zink_dri.so at
+  # kms_swrast (software), so only install it when explicitly requested and
+  # when it does not replace mesa.
+  pkg_installed mesa || pkgs+=(mesa)
+  if [[ ${NOCTALIA_USE_MESA_ZINK:-0} == 1 ]] && ! pkg_installed mesa-zink; then
+    if apt install -s -y mesa-zink 2>/dev/null | grep -q '^Remv mesa '; then
+      warn "skipping mesa-zink: it would replace mesa (hardware Zink)"
+    else
+      pkgs+=(mesa-zink)
+    fi
+  fi
   [[ -e "$PREFIX/lib/dri/zink_dri.so" ]] || pkgs+=(mesa)
-  [[ -f "$PREFIX/lib/libvulkan_freedreno.so" ]] || pkgs+=(mesa-vulkan-icd-freedreno)
   command -v patchelf >/dev/null 2>&1 || pkgs+=(patchelf)
   command -v proot-distro >/dev/null 2>&1 || pkgs+=(proot-distro)
   command -v dpkg >/dev/null 2>&1 || pkgs+=(dpkg)
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || pkgs+=(curl)
+
   if ((${#pkgs[@]})); then
     apt update || warn "apt update failed"
-    local pkg
-    for pkg in "${pkgs[@]}"; do
-      info "installing Termux package: $pkg"
-      apt_install "$pkg" || warn "could not install $pkg"
-    done
+    info "installing Termux HWA packages: ${pkgs[*]}"
+    if ! apt_install "${pkgs[@]}"; then
+      warn "batch install failed; retrying packages one by one"
+      for pkg in "${pkgs[@]}"; do
+        info "installing Termux package: $pkg"
+        apt_install "$pkg" || warn "could not install $pkg"
+      done
+    fi
   fi
 
   if [[ ! -e "$PREFIX/glibc/lib/ld-linux-aarch64.so.1" ]]; then
@@ -253,16 +360,19 @@ ensure_termux_packages() {
     info "installing glibc-runner"
     apt_install glibc-runner || warn "could not install glibc-runner"
   fi
+}
 
-  if [[ ! -f "$PREFIX/lib/libvulkan_freedreno.so" &&
-        ! -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json" &&
-        ! -f "$PREFIX/share/vulkan/icd.d/freedreno_icd.json" ]]; then
-    info "Freedreno Vulkan ICD not found; trying mesa-vulkan-icd-swrast"
-    apt_install mesa-vulkan-icd-swrast || warn "could not install mesa-vulkan-icd-swrast"
-  fi
-
-  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-    apt_install curl || warn "could not install curl"
+# The Termux session clients (GTK, Xwayland, etc.) use the Bionic KGSL Mesa
+# stack. Install it when the device exposes KGSL and it is missing.
+ensure_session_kgsl() {
+  kgsl_present || return 0
+  [[ -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]] && return 0
+  [[ ${NOCTALIA_SKIP_DEPS:-0} == 1 ]] && return 0
+  local helper="$self_dir/termux-compat/install-freedreno-kgsl.sh"
+  [[ -x $helper ]] || return 0
+  info "installing the Termux KGSL Mesa stack for session clients"
+  if ! "$helper"; then
+    warn "could not install the Termux KGSL Mesa stack (session clients may use llvmpipe)"
   fi
 }
 
@@ -401,6 +511,80 @@ bootstrap_rootfs() {
   proot-distro login archlinuxarm -- \
     bash -lc 'pacman -Syu --noconfirm && pacman -S --needed --noconfirm noctalia' ||
     die "Noctalia installation in archlinuxarm failed"
+}
+
+# Install the glibc Mesa/Vulkan stack inside the Arch rootfs. The stock
+# vulkan-freedreno is DRM-only, but it is still needed for vulkaninfo and as a
+# fallback; install_private_vulkan replaces the private copy with a KGSL build
+# when one is available.
+ensure_rootfs_packages() {
+  if [[ ${NOCTALIA_SKIP_ROOTFS_PACKAGES:-0} == 1 ]]; then
+    info "skipping rootfs package installation (NOCTALIA_SKIP_ROOTFS_PACKAGES=1)"
+    return 0
+  fi
+  command -v proot-distro >/dev/null 2>&1 || {
+    warn "proot-distro not found; cannot install rootfs HWA packages automatically"
+    return 0
+  }
+  local container=""
+  case "$ROOTFS" in
+    *"/containers/archlinuxarm/rootfs"|*"/installed-rootfs/archlinuxarm")
+      container=archlinuxarm
+      ;;
+    *)
+      warn "rootfs is not archlinuxarm; install mesa vulkan-freedreno vulkan-swrast vulkan-tools manually"
+      return 0
+      ;;
+  esac
+  if proot-distro login "$container" -- \
+       pacman -Q mesa vulkan-freedreno vulkan-swrast vulkan-tools \
+       >/dev/null 2>&1; then
+    info "rootfs HWA packages already installed"
+  else
+    info "installing rootfs HWA packages: mesa vulkan-freedreno vulkan-swrast vulkan-tools"
+    if ! proot-distro login "$container" -- \
+         pacman -Sy --noconfirm --needed \
+         mesa vulkan-freedreno vulkan-swrast vulkan-tools; then
+      warn "could not install rootfs HWA packages (continuing)"
+    fi
+  fi
+  # mesa-utils provides eglinfo/es2_info for the HWA diagnostics. It is not
+  # required for rendering, so a failure here is not fatal.
+  if ! proot-distro login "$container" -- pacman -Q mesa-utils >/dev/null 2>&1; then
+    proot-distro login "$container" -- \
+      pacman -Sy --noconfirm --needed mesa-utils >/dev/null 2>&1 ||
+      warn "could not install mesa-utils in the rootfs (diagnostics only)"
+  fi
+}
+
+# Build a KGSL Turnip inside the Arch rootfs when the device exposes KGSL but
+# neither the private glibc stack nor the rootfs package supports it.
+ensure_kgsl_turnip() {
+  kgsl_present || return 0
+  find_kgsl_turnip >/dev/null 2>&1 && return 0
+  if [[ ${NOCTALIA_SKIP_KGSL_BUILD:-0} == 1 ]]; then
+    warn "no KGSL-capable Turnip and NOCTALIA_SKIP_KGSL_BUILD=1"
+    return 1
+  fi
+  local builder="$self_dir/termux-compat/build-arch-turnip.sh"
+  if [[ ! -x $builder ]]; then
+    warn "KGSL Turnip builder missing: $builder"
+    return 1
+  fi
+  case "$ROOTFS" in
+    *"/containers/archlinuxarm/rootfs"|*"/installed-rootfs/archlinuxarm") ;;
+    *)
+      warn "cannot build KGSL Turnip for a non-archlinuxarm rootfs"
+      return 1
+      ;;
+  esac
+  info "no KGSL-capable Turnip found; building one inside archlinuxarm"
+  info "  this can take several minutes and requires network access"
+  if ! "$builder"; then
+    warn "KGSL Turnip build failed; HWA may fall back to llvmpipe"
+    return 1
+  fi
+  find_kgsl_turnip >/dev/null 2>&1
 }
 
 setup_private_runtime() {
@@ -661,17 +845,29 @@ verify_glibc_elf() {
   fi
 }
 
-# Copy glibc Vulkan drivers into rootfs-libs and create private glibc ICD
-# manifests. runtime.env points only at these manifests; the Bionic manifests
-# in $PREFIX/share/vulkan/icd.d must never reach the glibc Mesa stack.
+# Copy glibc Vulkan drivers into rootfs-libs, patch their RPATH/RUNPATH to the
+# private runtime, and create private glibc ICD manifests. runtime.env points
+# only at these manifests; the Bionic manifests in $PREFIX/share/vulkan/icd.d
+# must never reach the glibc Mesa stack.
 install_private_vulkan() {
-  local candidate f freedreno_src="" lvp_src=""
+  local candidate f freedreno_src="" lvp_src="" private_driver
 
-  for candidate in \
-    "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" \
-    "$ROOTFS/usr/lib/libvulkan_freedreno.so"; do
-    [[ -f $candidate ]] && { freedreno_src="$candidate"; break; }
-  done
+  # A KGSL device must get a KGSL-capable Turnip; a DRM-only rootfs build
+  # silently fails to see /dev/kgsl-3d0 and makes Zink fall back to llvmpipe.
+  if kgsl_present; then
+    freedreno_src="$(find_kgsl_turnip || true)"
+    if [[ -z $freedreno_src ]]; then
+      warn "KGSL device detected (/dev/kgsl-3d0) but no KGSL-capable Turnip was found"
+      warn "  hardware acceleration will not work until the KGSL Turnip is installed"
+    fi
+  fi
+  if [[ -z $freedreno_src ]]; then
+    for candidate in \
+      "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" \
+      "$ROOTFS/usr/lib/libvulkan_freedreno.so"; do
+      [[ -f $candidate ]] && { freedreno_src="$candidate"; break; }
+    done
+  fi
   for candidate in \
     "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_lvp.so" \
     "$ROOTFS/usr/lib/libvulkan_lvp.so"; do
@@ -694,14 +890,28 @@ install_private_vulkan() {
   mkdir -p "$vulkan_dir" "$libs_dir/dri" "$libs_dir/gbm"
 
   if [[ -n $freedreno_src ]]; then
-    # Remove the rootfs symlink created by setup_private_runtime first; cp -f
-    # would otherwise follow it and overwrite the rootfs package file.
-    rm -f "$libs_dir/libvulkan_freedreno.so"
-    cp -f "$freedreno_src" "$libs_dir/libvulkan_freedreno.so"
-    verify_glibc_elf "$libs_dir/libvulkan_freedreno.so"
+    private_driver="$libs_dir/libvulkan_freedreno.so"
+    # setup_private_runtime creates a symlink to the rootfs package; remove it
+    # first so cp writes a real private copy and never overwrites the rootfs.
+    rm -f "$private_driver"
+    cp -f "$freedreno_src" "$private_driver"
+    chmod 0755 "$private_driver"
+    if command -v patchelf >/dev/null 2>&1; then
+      if ! env -u LD_LIBRARY_PATH patchelf --force-rpath \
+           --set-rpath "$(runtime_rpath)" "$private_driver"; then
+        warn "patchelf could not set RPATH on $private_driver"
+      fi
+    fi
+    verify_glibc_elf "$private_driver"
     printf '{"file_format_version":"1.0.1","ICD":{"library_path":"%s","api_version":"1.4.363"}}\n' \
-      "$libs_dir/libvulkan_freedreno.so" >"$vulkan_dir/freedreno_icd.aarch64.json"
-    info "private glibc Turnip ICD: $libs_dir/libvulkan_freedreno.so"
+      "$private_driver" >"$vulkan_dir/freedreno_icd.aarch64.json"
+    info "private glibc Turnip ICD: $private_driver"
+    if kgsl_present && ! driver_supports_kgsl "$private_driver"; then
+      warn "private Turnip has no KGSL support: $private_driver"
+      warn "  Zink will not see /dev/kgsl-3d0 and may fall back to llvmpipe"
+    elif driver_supports_kgsl "$private_driver"; then
+      info "private Turnip has KGSL support: $(detect_gpu_model)"
+    fi
   else
     warn "no glibc libvulkan_freedreno.so found; hardware Vulkan unavailable"
   fi
@@ -709,6 +919,12 @@ install_private_vulkan() {
   if [[ -n $lvp_src ]]; then
     rm -f "$libs_dir/libvulkan_lvp.so"
     cp -f "$lvp_src" "$libs_dir/libvulkan_lvp.so"
+    chmod 0755 "$libs_dir/libvulkan_lvp.so"
+    if command -v patchelf >/dev/null 2>&1; then
+      env -u LD_LIBRARY_PATH patchelf --force-rpath \
+        --set-rpath "$(runtime_rpath)" "$libs_dir/libvulkan_lvp.so" ||
+        warn "patchelf could not set RPATH on libvulkan_lvp.so"
+    fi
     verify_glibc_elf "$libs_dir/libvulkan_lvp.so"
     printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' \
       "$libs_dir/libvulkan_lvp.so" >"$vulkan_dir/lvp_icd.aarch64.json"
@@ -718,8 +934,10 @@ install_private_vulkan() {
     warn "  for non-Adreno devices: proot-distro login archlinuxarm -- pacman -S --needed --noconfirm vulkan-swrast"
   fi
 
-  # Private glibc DRI drivers. The Bionic $PREFIX/lib/dri must never be used.
-  for candidate in "$ROOTFS/usr/lib/dri" "$PREFIX/glibc/opt/mesa-kgsl/lib/dri"; do
+  # Private glibc DRI drivers. The rootfs Mesa matches the patched libEGL;
+  # the native glibc Mesa tree supplies anything the rootfs does not provide
+  # (the last candidate wins for duplicate names).
+  for candidate in "$PREFIX/glibc/opt/mesa-kgsl/lib/dri" "$ROOTFS/usr/lib/dri"; do
     [[ -d $candidate ]] || continue
     for f in "$candidate"/*.so*; do
       [[ -e $f ]] || continue
@@ -728,7 +946,7 @@ install_private_vulkan() {
   done
 
   # Private glibc GBM backends.
-  for candidate in "$ROOTFS/usr/lib/gbm" "$PREFIX/glibc/opt/mesa-kgsl/lib/gbm"; do
+  for candidate in "$PREFIX/glibc/opt/mesa-kgsl/lib/gbm" "$ROOTFS/usr/lib/gbm"; do
     [[ -d $candidate ]] || continue
     for f in "$candidate"/*.so*; do
       [[ -e $f ]] || continue
@@ -758,38 +976,42 @@ require_graphics_stack() {
     missing+=("rootfs Mesa EGL ($ROOTFS/usr/lib/libEGL_mesa.so.0 missing)")
   fi
   if ((${#missing[@]})); then
-    die "graphics stack is incomplete: ${missing[*]}; Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast; rootfs: proot-distro login archlinuxarm -- pacman -S mesa vulkan-swrast (then rerun this installer)"
+    warn "graphics stack is incomplete: ${missing[*]}"
+    warn "  Termux: apt install -y x11-repo tur-repo && apt update && apt install -y mesa mesa-vulkan-icd-freedreno mesa-vulkan-icd-swrast mesa-zink vulkan-tools"
+    warn "  rootfs: proot-distro login archlinuxarm -- pacman -S mesa vulkan-freedreno vulkan-swrast vulkan-tools"
+    warn "  continuing; run 'mango-gpu-probe --check' after fixing the packages"
   fi
-  if [[ -e /dev/kgsl-3d0 && ! -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]]; then
-    warn "KGSL Mesa stack not found: $PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so"
-    warn "  session GL clients may fall back to llvmpipe; run: $self_dir/termux-compat/install-freedreno-kgsl.sh"
-  fi
-  if [[ ! -f "$PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so" ]]; then
-    local rootfs_vk="$ROOTFS/usr/lib/libvulkan_freedreno.so"
-    if [[ -f $rootfs_vk ]] && ! grep -aq '/dev/kgsl-3d0' "$rootfs_vk"; then
-      warn "rootfs Turnip has no KGSL support: $rootfs_vk"
-      warn "  run: $self_dir/termux-compat/build-arch-turnip.sh (builds KGSL Turnip inside the rootfs)"
+  if kgsl_present; then
+    if find_kgsl_turnip >/dev/null 2>&1; then
+      info "KGSL Turnip available: $(find_kgsl_turnip)"
+    else
+      warn "KGSL device present but no KGSL-capable Turnip found"
+      warn "  run: $self_dir/termux-compat/build-arch-turnip.sh"
+      warn "  or set NOCTALIA_SKIP_KGSL_BUILD=1 to skip the automatic build"
     fi
-    warn "native glibc Turnip not found: $PREFIX/glibc/opt/mesa-kgsl/lib/libvulkan_freedreno.so"
-    warn "  Noctalia will use the rootfs Mesa; if it is black or uses llvmpipe, install the glibc KGSL stack."
+    if [[ ! -f "$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so" ]]; then
+      warn "KGSL Mesa stack not found: $PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so"
+      warn "  session GL clients may fall back to llvmpipe; run: $self_dir/termux-compat/install-freedreno-kgsl.sh"
+    fi
+  fi
+  local rootfs_vk="$ROOTFS/usr/lib/libvulkan_freedreno.so"
+  if [[ -f $rootfs_vk ]] && ! driver_supports_kgsl "$rootfs_vk"; then
+    info "rootfs Turnip is DRM-only (no /dev/kgsl-3d0); a KGSL Turnip is required on this device"
   fi
 }
 
 write_runtime_env() {
   local runtime_env="$priv_dir/runtime.env"
-  local tmp has_qt=0 libgl="" gbm=""
-  local qml="" qt_plugin="" qt_platform=""
+  local tmp has_qt=0 qml="" qt_plugin="" qt_platform=""
+  local gpu_model low_end=0 kgsl=0 tu_debug present_mode
+  local freedreno_icd="$vulkan_dir/freedreno_icd.aarch64.json"
+  local lvp_icd="$vulkan_dir/lvp_icd.aarch64.json"
+  local selected_vk="" software_fallback=0 hwa=0 driver_kgsl=0
 
   if command -v readelf >/dev/null 2>&1 &&
      readelf -d "$ROOTFS/usr/bin/noctalia" 2>/dev/null |
        grep -q 'NEEDED.*libQt6'; then
     has_qt=1
-  fi
-  if [[ -d "$ROOTFS/usr/lib/dri" ]]; then
-    libgl="$ROOTFS/usr/lib/dri"
-  fi
-  if [[ -d "$ROOTFS/usr/lib/gbm" ]]; then
-    gbm="$ROOTFS/usr/lib/gbm"
   fi
   if ((has_qt)); then
     if [[ -d "$ROOTFS/usr/lib/qt6/qml" ]]; then
@@ -803,44 +1025,45 @@ write_runtime_env() {
     fi
   fi
 
-  # Detect rootfs glibc mesa with Turnip/KGSL (Zink) for noctalia
-  local rootfs_egl_dir="" rootfs_libgl="" rootfs_gbm="" rootfs_vk_icd=""
-  if [[ -f "$ROOTFS/usr/share/glvnd/egl_vendor.d/50_mesa.json" ]]; then
-    rootfs_egl_dir="$ROOTFS/usr/share/glvnd/egl_vendor.d"
+  gpu_model="$(detect_gpu_model)"
+  gpu_is_low_end "$gpu_model" && low_end=1
+  kgsl_present && kgsl=1
+
+  if [[ -f $freedreno_icd ]]; then
+    selected_vk="$freedreno_icd"
+    local vk_lib=""
+    vk_lib="$(icd_library_path "$freedreno_icd" || true)"
+    if [[ -n $vk_lib ]] && driver_supports_kgsl "$vk_lib"; then
+      driver_kgsl=1
+    fi
   fi
-  if [[ -d "$ROOTFS/usr/lib/dri" ]]; then
-    rootfs_libgl="$ROOTFS/usr/lib/dri"
-  fi
-  if [[ -d "$ROOTFS/usr/lib/gbm" ]]; then
-    rootfs_gbm="$ROOTFS/usr/lib/gbm"
-  fi
-  if [[ -f "$ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json" ]]; then
-    rootfs_vk_icd="$ROOTFS/usr/share/vulkan/icd.d/freedreno_icd.json"
+  if ((kgsl && !driver_kgsl)); then
+    # A KGSL device without a KGSL Turnip cannot use the GPU. Prefer the
+    # explicit lavapipe fallback so Noctalia still starts, but make the
+    # degradation loud and visible in the environment.
+    if [[ -f $lvp_icd ]]; then
+      selected_vk="$lvp_icd"
+      software_fallback=1
+    fi
+  elif [[ -n $selected_vk ]]; then
+    hwa=1
+  elif [[ -f $lvp_icd ]]; then
+    selected_vk="$lvp_icd"
+    software_fallback=1
   fi
 
-  # Native glibc mesa-kgsl build for Turnip/Zink hardware acceleration
-  local glibc_mesa_kgsl="/data/data/com.termux/files/usr/glibc/opt/mesa-kgsl"
-  local glibc_egl_dir="" glibc_libgl="" glibc_gbm="" glibc_vk_icd=""
-  if [[ -f "$glibc_mesa_kgsl/share/glvnd/egl_vendor.d/50_mesa.json" &&
-        -d "$glibc_mesa_kgsl/lib/dri" ]]; then
-    glibc_egl_dir="$glibc_mesa_kgsl/share/glvnd/egl_vendor.d"
+  tu_debug="${NOCTALIA_TU_DEBUG:-}"
+  if [[ -z $tu_debug ]]; then
+    if ((low_end)); then
+      # Adreno 610/A6xx: noconform is required so Turnip does not hide the
+      # Vulkan features Zink needs. Do not force sysmem on 6xx (it costs GMEM).
+      tu_debug="noconform"
+    else
+      # Adreno 7xx: sysmem avoids the black-screen wl_shm path on this stack.
+      tu_debug="noconform,sysmem"
+    fi
   fi
-  if [[ -d "$glibc_mesa_kgsl/lib/dri" ]]; then
-    glibc_libgl="$glibc_mesa_kgsl/lib/dri"
-  fi
-  if [[ -d "$glibc_mesa_kgsl/lib/gbm" ]]; then
-    glibc_gbm="$glibc_mesa_kgsl/lib/gbm"
-  fi
-  if [[ -f "$glibc_mesa_kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]]; then
-    glibc_vk_icd="$glibc_mesa_kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json"
-  fi
-
-  local selected_vk=""
-  if [[ -f "$vulkan_dir/freedreno_icd.aarch64.json" ]]; then
-    selected_vk="$vulkan_dir/freedreno_icd.aarch64.json"
-  elif [[ -f "$vulkan_dir/lvp_icd.aarch64.json" ]]; then
-    selected_vk="$vulkan_dir/lvp_icd.aarch64.json"
-  fi
+  present_mode="${NOCTALIA_PRESENT_MODE:-${MESA_VK_WSI_PRESENT_MODE:-fifo}}"
 
   tmp="$(mktemp "$TMPDIR/.runtime.env.XXXXXX")"
   {
@@ -854,95 +1077,50 @@ write_runtime_env() {
     printf 'export NOCTALIA_EGL_MANIFEST=%q\n' "$egl_dir/50_mesa.json"
     # Use native patched binary by default to avoid rootfs binary's RUNPATH issues
     printf 'export NOCTALIA_DIRECT_LOADER=0\n'
-    # Prefer native glibc mesa-kgsl for Turnip/KGSL/Zink hardware acceleration
-    if [[ -n $glibc_egl_dir ]]; then
-      printf 'export NOCTALIA_EGL_DIR=%q\n' "$glibc_egl_dir"
-      printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$glibc_egl_dir/50_mesa.json"
-      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$glibc_libgl"
-      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$glibc_gbm"
-      printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
-      printf 'export GALLIUM_DRIVER=zink\n'
-      # Also set these for children (noctalia-exec)
-      printf 'export __EGL_VENDOR_LIBRARY_DIRS=%q\n' "$glibc_egl_dir"
-      printf 'export LIBGL_DRIVERS_PATH=%q\n' "$glibc_libgl"
-      printf 'export GBM_BACKENDS_PATH=%q\n' "$glibc_gbm"
-      # TU_DEBUG=noconform,sysmem: noconform allows Vulkan 1.3+ on Adreno 735,
-      # sysmem forces sysmem path instead of gmem (fixes black screen with wl_shm)
-      printf 'export TU_DEBUG=noconform,sysmem\n'
-      # synchronization before draws to ensure Vulkan rendering reaches wl_shm buffer
-      # Force wl_shm instead of zwp_linux_dmabuf_v1 for Wayland buffer sharing
-      # to avoid black screen when glibc Zink renders to bionic mango compositor
-      # Force Vulkan WSI to use BGRA8_UNORM (8-bit) instead of 10-bit/float formats
-      # for wl_shm compatibility and correct alpha handling
-      # Disable problematic extensions that cause zero frames in GLES on Zink+Turnip
-      # Combined with -EGL_MESA_image_dma_buf_export (WORKING CONFIG FROM PREVIOUS SUCCESS)
-      # Zink descriptor mode: lazy avoids descriptor pool exhaustion issues
-      printf 'export ZINK_DESCRIPTORS=lazy\n'
-      # Force FIFO present mode to avoid incremental present bugs in Zink wl_shm
-      # Force GLES version to 3.0 (WORKING CONFIG FROM PREVIOUS SUCCESS)
-      # Force Desktop OpenGL 4.6 for apps that support it (ghostty uses this)
-      # Ensure no GL errors are silently ignored
-      # Disable indirect rendering (not supported anyway)
-      printf 'export LIBGL_ALWAYS_INDIRECT=0\n'
-      # Disable software rendering - use Zink+Turnip hardware acceleration
-      printf 'export LIBGL_ALWAYS_SOFTWARE=0\n'
-      # The KGSL Turnip Vulkan WSI crashes while creating the native dmabuf
-      # swapchain (SIGBUS in vkCreateWaylandSurfaceKHR/vkCreateSwapchainKHR).
-      # Force Mesa's software WSI *presentation* path: rendering still goes
-      # through Zink/Turnip on the GPU, but the rendered image is copied to a
-      # wl_shm buffer for the compositor instead of using the broken dmabuf
-      # swapchain.  This does not enable llvmpipe/softpipe.
-      printf 'export MESA_VK_WSI_DEBUG=sw\n'
-    elif [[ -n $rootfs_egl_dir ]]; then
-      # Use rootfs glibc mesa for noctalia (Turnip/KGSL via Zink)
-      printf 'export NOCTALIA_EGL_DIR=%q\n' "$rootfs_egl_dir"
-      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$rootfs_libgl"
-      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$rootfs_gbm"
-      printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
-      printf 'export GALLIUM_DRIVER=zink\n'
-      printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$rootfs_egl_dir/50_mesa.json"
-      # Avoid the KGSL Turnip native dmabuf swapchain SIGBUS; rendering stays
-      # on Zink/Turnip, presentation uses Mesa's wl_shm copy path.
-      printf 'export MESA_VK_WSI_DEBUG=sw\n'
-    else
-      printf 'export NOCTALIA_EGL_DIR=%q\n' "$egl_dir"
-      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$libgl"
-      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$gbm"
-    fi
-    # Prefer the private manifest with the patched libEGL in rootfs-libs.
-    # Later assignments win when runtime.env is sourced.
-    if [[ -f "$egl_dir/50_mesa.json" ]]; then
-      printf 'export NOCTALIA_EGL_DIR=%q\n' "$egl_dir"
-      printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$egl_dir/50_mesa.json"
+    # Always use the private runtime; never fall back to Bionic $PREFIX paths.
+    printf 'export NOCTALIA_EGL_DIR=%q\n' "$egl_dir"
+    printf 'export NOCTALIA_EGL_VENDOR_FILENAMES=%q\n' "$egl_dir/50_mesa.json"
+    printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$libs_dir/dri"
+    printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$libs_dir/gbm"
+    printf 'export __EGL_VENDOR_LIBRARY_DIRS=%q\n' "$egl_dir"
+    printf 'export LIBGL_DRIVERS_PATH=%q\n' "$libs_dir/dri"
+    printf 'export GBM_BACKENDS_PATH=%q\n' "$libs_dir/gbm"
+    printf 'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
+    printf 'export GALLIUM_DRIVER=zink\n'
+    printf 'export TU_DEBUG=%q\n' "$tu_debug"
+    printf 'export MESA_VK_WSI_PRESENT_MODE=%q\n' "$present_mode"
+    # Zink descriptor mode: lazy avoids descriptor pool exhaustion issues.
+    printf 'export ZINK_DESCRIPTORS=lazy\n'
+    printf 'export LIBGL_ALWAYS_INDIRECT=0\n'
+    printf 'export LIBGL_ALWAYS_SOFTWARE=0\n'
+    # The KGSL Turnip Vulkan WSI crashes while creating the native dmabuf
+    # swapchain (SIGBUS in vkCreateWaylandSurfaceKHR/vkCreateSwapchainKHR).
+    # Force Mesa's software WSI *presentation* path: rendering still goes
+    # through Zink/Turnip on the GPU, but the rendered image is copied to a
+    # wl_shm buffer for the compositor instead of using the broken dmabuf
+    # swapchain. This does not enable llvmpipe/softpipe.
+    printf 'export MESA_VK_WSI_DEBUG=sw\n'
+    printf 'export NOCTALIA_GPU_MODEL=%q\n' "$gpu_model"
+    printf 'export NOCTALIA_LOW_END_GPU=%d\n' "$low_end"
+    printf 'export NOCTALIA_KGSL=%d\n' "$kgsl"
+    printf 'export NOCTALIA_DRIVER_KGSL=%d\n' "$driver_kgsl"
+    printf 'export NOCTALIA_HWA=%d\n' "$hwa"
+    if ((software_fallback)); then
+      printf 'export LIBGL_ALWAYS_SOFTWARE=1\n'
+      printf 'export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe\n'
+      printf 'export GALLIUM_DRIVER=llvmpipe\n'
+      printf 'export NOCTALIA_SOFTWARE_FALLBACK=1\n'
     fi
     if [[ -n $selected_vk ]]; then
       printf 'export VK_ICD_FILENAMES=%q\n' "$selected_vk"
       printf 'export VK_DRIVER_FILES=%q\n' "$selected_vk"
-      case "$selected_vk" in
-        *lvp*)
-          # No Turnip ICD: keep Noctalia starting with a software Vulkan/GL
-          # fallback instead of failing with eglInitialize.
-          printf 'export LIBGL_ALWAYS_SOFTWARE=1\n'
-          printf 'export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe\n'
-          printf 'export GALLIUM_DRIVER=llvmpipe\n'
-          printf 'export NOCTALIA_SOFTWARE_FALLBACK=1\n'
-          ;;
-      esac
     fi
     printf 'export NOCTALIA_VULKAN_DIR=%q\n' "$vulkan_dir"
-    if [[ -f "$vulkan_dir/freedreno_icd.aarch64.json" ]]; then
-      printf 'export NOCTALIA_VULKAN_FREEDRENO=%q\n' "$vulkan_dir/freedreno_icd.aarch64.json"
+    if [[ -f $freedreno_icd ]]; then
+      printf 'export NOCTALIA_VULKAN_FREEDRENO=%q\n' "$freedreno_icd"
     fi
-    if [[ -f "$vulkan_dir/lvp_icd.aarch64.json" ]]; then
-      printf 'export NOCTALIA_VULKAN_LVP=%q\n' "$vulkan_dir/lvp_icd.aarch64.json"
-    fi
-    if [[ -d "$libs_dir/dri" ]] && compgen -G "$libs_dir/dri/*.so*" >/dev/null; then
-      printf 'export NOCTALIA_LIBGL_DRIVERS=%q\n' "$libs_dir/dri"
-      printf 'export LIBGL_DRIVERS_PATH=%q\n' "$libs_dir/dri"
-    fi
-    if [[ -d "$libs_dir/gbm" ]] && compgen -G "$libs_dir/gbm/*.so*" >/dev/null; then
-      printf 'export NOCTALIA_GBM_BACKENDS=%q\n' "$libs_dir/gbm"
-      printf 'export GBM_BACKENDS_PATH=%q\n' "$libs_dir/gbm"
+    if [[ -f $lvp_icd ]]; then
+      printf 'export NOCTALIA_VULKAN_LVP=%q\n' "$lvp_icd"
     fi
     printf 'export NOCTALIA_HAS_QT=%d\n' "$has_qt"
     if ((has_qt)); then
@@ -968,6 +1146,10 @@ write_runtime_env() {
   fi
   mv -f "$tmp" "$runtime_env"
   info "wrote runtime env: $runtime_env"
+  if ((software_fallback && kgsl)); then
+    warn "KGSL is present but the private Turnip has no KGSL support; using llvmpipe"
+    warn "  repair: termux-compat/build-arch-turnip.sh, then rerun this installer"
+  fi
 }
 
 build_patched_cache() {
@@ -1000,19 +1182,19 @@ build_patched_cache() {
     return 0
   fi
   chmod 0755 "$tmp"
-  if ! patchelf --set-interpreter "$termux_loader" --force-rpath \
+  if ! env -u LD_LIBRARY_PATH patchelf --set-interpreter "$termux_loader" --force-rpath \
        --set-rpath "$rpath" "$tmp"; then
     rm -f "$tmp"
     warn "patchelf failed to patch the fallback binary"
     return 0
   fi
-  if ! patchelf --replace-needed libstdc++.so.6 "$libstdcpp" "$tmp"; then
+  if ! env -u LD_LIBRARY_PATH patchelf --replace-needed libstdc++.so.6 "$libstdcpp" "$tmp"; then
     rm -f "$tmp"
     warn "patchelf failed to pin rootfs libstdc++"
     return 0
   fi
   # Add our EGL wrapper library to intercept eglChooseConfig/eglGetConfigs for 8-bit RGBA8888
-  if ! patchelf --add-needed "$ROOTFS/usr/lib/libEGL_mesa.so.0" "$tmp"; then
+  if ! env -u LD_LIBRARY_PATH patchelf --add-needed "$ROOTFS/usr/lib/libEGL_mesa.so.0" "$tmp"; then
     rm -f "$tmp"
     warn "patchelf failed to add libEGL_mesa_wrap.so"
     return 0
@@ -1171,6 +1353,7 @@ _saved_mesa_ext_override="${MESA_EXTENSION_OVERRIDE:-}"
 _saved_zink_debug="${ZINK_DEBUG:-}"
 _saved_tu_debug="${TU_DEBUG:-}"
 _saved_mesa_vk_wsi_debug="${MESA_VK_WSI_DEBUG:-}"
+_saved_mesa_vk_wsi_present="${MESA_VK_WSI_PRESENT_MODE:-}"
 
 clear_foreign_env
 
@@ -1187,6 +1370,7 @@ if [[ -n $_saved_egl_dir ]]; then export NOCTALIA_EGL_DIR="$_saved_egl_dir"; fi
 if [[ -n $_saved_egl_vendor_filenames_var ]]; then export NOCTALIA_EGL_VENDOR_FILENAMES="$_saved_egl_vendor_filenames_var"; fi
 if [[ -n $_saved_tu_debug ]]; then export TU_DEBUG="$_saved_tu_debug"; fi
 if [[ -n $_saved_mesa_vk_wsi_debug ]]; then export MESA_VK_WSI_DEBUG="$_saved_mesa_vk_wsi_debug"; fi
+if [[ -n $_saved_mesa_vk_wsi_present ]]; then export MESA_VK_WSI_PRESENT_MODE="$_saved_mesa_vk_wsi_present"; fi
 
 # clear_foreign_env drops rootfs XKB state; restore the native values again.
 export_native_xkb
@@ -1266,12 +1450,22 @@ fi
 : "${MESA_LOADER_DRIVER_OVERRIDE:=zink}"
 : "${GALLIUM_DRIVER:=zink}"
 : "${MESA_VK_WSI_DEBUG:=sw}"
-: "${TU_DEBUG:=noconform,sysmem}"
+if [[ ${NOCTALIA_LOW_END_GPU:-0} == 1 ]]; then
+  : "${TU_DEBUG:=noconform}"
+else
+  : "${TU_DEBUG:=noconform,sysmem}"
+fi
+: "${MESA_VK_WSI_PRESENT_MODE:=fifo}"
 : "${ZINK_DESCRIPTORS:=lazy}"
 : "${LIBGL_ALWAYS_SOFTWARE:=0}"
 : "${LIBGL_ALWAYS_INDIRECT:=0}"
-export MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MESA_VK_WSI_DEBUG TU_DEBUG ZINK_DESCRIPTORS
+export MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER MESA_VK_WSI_DEBUG TU_DEBUG
+export MESA_VK_WSI_PRESENT_MODE ZINK_DESCRIPTORS
 export LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT
+if [[ -e /dev/kgsl-3d0 && ${NOCTALIA_HWA:-0} != 1 ]]; then
+  printf 'warning: /dev/kgsl-3d0 is present but HWA is not active\n' >&2
+  printf '  run: mango-gpu-probe --check (see the reason above)\n' >&2
+fi
 if [[ ${NOCTALIA_EGL_DEBUG:-0} == 1 ]]; then
   export EGL_LOG_LEVEL=debug
 fi
@@ -1356,6 +1550,30 @@ fi
 : "${DISPLAY:=:0}"
 export DISPLAY
 
+# --diagnose must work without a running compositor: print the effective glibc
+# runtime and run the GPU probe, then exit before the Wayland socket preflight.
+if [[ ${1:-} == "--diagnose" ]]; then
+  printf 'noctalia: rootfs=%s native=%s\n' \
+    "${NOCTALIA_ROOTFS:-?}" "${NOCTALIA_NATIVE_BIN:-?}" >&2
+  printf 'noctalia: renderer=%s MESA_VK_WSI_DEBUG=%s present=%s loader=%s\n' \
+    "${MESA_LOADER_DRIVER_OVERRIDE:-?}" "${MESA_VK_WSI_DEBUG:-?}" \
+    "${MESA_VK_WSI_PRESENT_MODE:-?}" "${NOCTALIA_LOADER:-?}" >&2
+  printf 'noctalia: egl=%s manifest=%s\n' \
+    "${NOCTALIA_EGL_LIB:-?}" "${NOCTALIA_EGL_MANIFEST:-?}" >&2
+  printf 'noctalia: VK_ICD=%s LIBGL_ALWAYS_SOFTWARE=%s\n' \
+    "${VK_ICD_FILENAMES:-?}" "${LIBGL_ALWAYS_SOFTWARE:-?}" >&2
+  printf 'noctalia: GPU=%s KGSL=%s low-end=%s HWA=%s driver_kgsl=%s\n' \
+    "${NOCTALIA_GPU_MODEL:-unknown}" "${NOCTALIA_KGSL:-0}" \
+    "${NOCTALIA_LOW_END_GPU:-0}" "${NOCTALIA_HWA:-0}" \
+    "${NOCTALIA_DRIVER_KGSL:-0}" >&2
+  if [[ -x "$PREFIX/libexec/mango-termux/gpu-probe" ]]; then
+    "$PREFIX/libexec/mango-termux/gpu-probe" || true
+  elif command -v mango-gpu-probe >/dev/null 2>&1; then
+    mango-gpu-probe || true
+  fi
+  exit 0
+fi
+
 # Wayland socket preflight: never let noctalia start into a missing or stale
 # display and exit silently.
 wayland_socket() {
@@ -1439,14 +1657,19 @@ show_recent_log() {
 print_launch_env() {
   printf 'noctalia: WAYLAND_DISPLAY=%s socket=%s\n' \
     "${WAYLAND_DISPLAY:-}" "$(wayland_socket)" >&2
-  printf 'noctalia: renderer=%s MESA_VK_WSI_DEBUG=%s loader=%s\n' \
-    "${MESA_LOADER_DRIVER_OVERRIDE:-?}" "${MESA_VK_WSI_DEBUG:-?}" "${NOCTALIA_LOADER:-?}" >&2
+  printf 'noctalia: renderer=%s MESA_VK_WSI_DEBUG=%s present=%s loader=%s\n' \
+    "${MESA_LOADER_DRIVER_OVERRIDE:-?}" "${MESA_VK_WSI_DEBUG:-?}" \
+    "${MESA_VK_WSI_PRESENT_MODE:-?}" "${NOCTALIA_LOADER:-?}" >&2
   printf 'noctalia: rootfs=%s native=%s\n' \
     "${NOCTALIA_ROOTFS:-?}" "${NOCTALIA_NATIVE_BIN:-?}" >&2
   printf 'noctalia: egl=%s manifest=%s\n' \
     "${NOCTALIA_EGL_LIB:-?}" "${NOCTALIA_EGL_MANIFEST:-?}" >&2
   printf 'noctalia: VK_ICD=%s LIBGL_ALWAYS_SOFTWARE=%s\n' \
     "${VK_ICD_FILENAMES:-?}" "${LIBGL_ALWAYS_SOFTWARE:-?}" >&2
+  printf 'noctalia: GPU=%s KGSL=%s low-end=%s HWA=%s driver_kgsl=%s\n' \
+    "${NOCTALIA_GPU_MODEL:-unknown}" "${NOCTALIA_KGSL:-0}" \
+    "${NOCTALIA_LOW_END_GPU:-0}" "${NOCTALIA_HWA:-0}" \
+    "${NOCTALIA_DRIVER_KGSL:-0}" >&2
   printf 'noctalia: vulkan_dir=%s\n' "${NOCTALIA_VULKAN_DIR:-?}" >&2
 }
 
@@ -1478,6 +1701,10 @@ show_egl_diagnostics() {
       printf '  ICD: %s\n    %s\n    library: %s (%s)\n' \
         "$_icd" "$(cat "$_icd" 2>/dev/null)" "$_lib" \
         "$([[ -e $_lib ]] && echo exists || echo MISSING)" >&2
+      if [[ -e $_lib ]]; then
+        printf '    KGSL support: %s\n' \
+          "$(grep -aq '/dev/kgsl-3d0' "$_lib" 2>/dev/null && echo yes || echo no)" >&2
+      fi
     else
       printf '  ICD missing: %s\n' "$_icd" >&2
     fi
@@ -1487,16 +1714,20 @@ show_egl_diagnostics() {
   printf '  NOCTALIA_VULKAN_LVP=%s\n' "${NOCTALIA_VULKAN_LVP:-}" >&2
   printf '  MESA_LOADER_DRIVER_OVERRIDE=%s GALLIUM_DRIVER=%s LIBGL_ALWAYS_SOFTWARE=%s\n' \
     "${MESA_LOADER_DRIVER_OVERRIDE:-}" "${GALLIUM_DRIVER:-}" "${LIBGL_ALWAYS_SOFTWARE:-}" >&2
+  printf '  GPU=%s KGSL=%s low-end=%s HWA=%s driver_kgsl=%s\n' \
+    "${NOCTALIA_GPU_MODEL:-unknown}" "${NOCTALIA_KGSL:-0}" \
+    "${NOCTALIA_LOW_END_GPU:-0}" "${NOCTALIA_HWA:-0}" \
+    "${NOCTALIA_DRIVER_KGSL:-0}" >&2
+  if [[ -e /dev/kgsl-3d0 && ${NOCTALIA_HWA:-0} != 1 ]]; then
+    printf '  WARNING: /dev/kgsl-3d0 is present but HWA is not active\n' >&2
+    printf '    reason: no KGSL-capable Turnip or Zink initialization failed\n' >&2
+    printf '    run: mango-gpu-probe --check\n' >&2
+  fi
   printf '  repair: install-noctalia-termux.sh --force --no-integrate\n' >&2
   printf '  or: termux-compat/install-egl-kopper.sh "%s" --force\n' "${NOCTALIA_ROOTFS:-}" >&2
   printf '  EGL debug: NOCTALIA_EGL_DEBUG=1 noctalia\n' >&2
   unset _icd _lib 2>/dev/null || true
 }
-
-if [[ ${1:-} == "--diagnose" ]]; then
-  print_launch_env
-  exit 0
-fi
 
 run_noctalia() {
   local rc=0 start=$SECONDS log
@@ -1644,6 +1875,17 @@ install_launchers() {
   info "installed launcher: $bin_mango"
   info "installed child wrapper: $bin_exec"
   info "installed terminal wrapper: $bin_terminal"
+}
+
+install_gpu_probe() {
+  local src="$self_dir/termux-compat/gpu-probe"
+  local dst="$priv_dir/gpu-probe"
+  local link="$PREFIX/bin/mango-gpu-probe"
+  [[ -f $src ]] || { warn "gpu-probe missing: $src"; return 0; }
+  mkdir -p "$priv_dir" "$PREFIX/bin"
+  install -m 0755 "$src" "$dst"
+  ln -sfn "$dst" "$link"
+  info "installed GPU probe: $link"
 }
 
 # Idempotently point mango's TERMINAL at noctalia-terminal, even when env.conf
@@ -2083,6 +2325,89 @@ ensure_mics_source() {
   info "enabled Noctalia autostart in: $file"
 }
 
+# On fill-rate limited Adreno 6xx parts the multi-pass backdrop blur dominates
+# frame time. Drop in a config fragment that disables it and source the fragment
+# after windows.conf. The file is only created for low-end GPUs.
+ensure_low_end_gpu_config() {
+  local model low_end=0
+  model="$(detect_gpu_model)"
+  gpu_is_low_end "$model" && low_end=1
+  ((low_end)) || return 0
+  if [[ ${NOCTALIA_SKIP_GPU_TUNING:-0} == 1 ]]; then
+    info "skipping low-end GPU tuning (NOCTALIA_SKIP_GPU_TUNING=1)"
+    return 0
+  fi
+
+  local dir="$HOME/.config/mango"
+  local file="$dir/low-end-gpu.conf"
+  local conf="$dir/config.conf"
+  local tmp
+
+  mkdir -p "$dir" 2>/dev/null || return 0
+  tmp="$(mktemp "${file}.tmp.XXXXXX" 2>/dev/null)" || {
+    warn "cannot create temporary file for: $file"
+    return 0
+  }
+  {
+    printf '# Auto-generated for fill-rate limited Adreno GPUs (%s).\n' "$model"
+    printf '# The multi-pass backdrop blur is the most expensive effect on\n'
+    printf '# Adreno 610-class hardware; disable it to keep popups smooth.\n'
+    printf 'blur=0\n'
+    printf 'blur_layer=0\n'
+    printf 'blur_optimized=1\n'
+    printf 'blur_params_num_passes=1\n'
+    printf 'blur_params_radius=2\n'
+    printf 'blur_params_noise=0.0\n'
+    printf 'blur_params_brightness=0.9\n'
+    printf 'blur_params_contrast=0.9\n'
+    printf 'blur_params_saturation=1.0\n'
+  } >"$tmp" 2>/dev/null || {
+    rm -f "$tmp"
+    warn "cannot write $tmp"
+    return 0
+  }
+  if [[ -f $file ]] && cmp -s "$file" "$tmp"; then
+    rm -f "$tmp"
+  else
+    chmod --reference="$file" "$tmp" 2>/dev/null || true
+    if [[ -f $file ]]; then
+      backup_once "$file" || { rm -f "$tmp"; return 0; }
+    fi
+    if ! mv "$tmp" "$file" 2>/dev/null; then
+      rm -f "$tmp"
+      warn "cannot replace: $file"
+      return 0
+    fi
+    info "wrote low-end GPU tuning: $file"
+  fi
+
+  [[ -f $conf ]] || return 0
+  grep -qE '^[[:space:]]*source(_optional)?[[:space:]]*=[[:space:]]*.*low-end-gpu\.conf' \
+    "$conf" && return 0
+
+  tmp="$(mktemp "${conf}.tmp.XXXXXX" 2>/dev/null)" || {
+    warn "cannot create temporary file for: $conf"
+    return 0
+  }
+  if ! cp "$conf" "$tmp"; then
+    rm -f "$tmp"
+    warn "cannot copy: $conf"
+    return 0
+  fi
+  printf '\n# Low-end Adreno GPU tuning (auto-generated)\nsource_optional=./low-end-gpu.conf\n' >>"$tmp"
+  chmod --reference="$conf" "$tmp" 2>/dev/null || true
+  if ! backup_once "$conf"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  if ! mv "$tmp" "$conf" 2>/dev/null; then
+    rm -f "$tmp"
+    warn "cannot replace: $conf"
+    return 0
+  fi
+  info "enabled low-end GPU tuning in: $conf"
+}
+
 run_mango_integrate() {
   local integrate=""
   if [[ -x "$PREFIX/bin/mango-integrate" ]]; then
@@ -2200,6 +2525,79 @@ run_check() {
   else
     info "native glibc Turnip not found; rootfs Mesa will be used"
   fi
+
+  local gpu_model=""
+  gpu_model="$(detect_gpu_model)"
+  if [[ -n $gpu_model ]]; then
+    check_pass "GPU: $gpu_model (KGSL=$([[ -e /dev/kgsl-3d0 ]] && echo yes || echo no), low-end=$(gpu_is_low_end "$gpu_model" && echo yes || echo no))"
+  else
+    info "GPU model not exposed by KGSL sysfs"
+  fi
+  local private_vk="$libs_dir/libvulkan_freedreno.so"
+  if [[ -f $private_vk ]]; then
+    if driver_supports_kgsl "$private_vk"; then
+      check_pass "private Turnip has KGSL support: $private_vk"
+    elif [[ -e /dev/kgsl-3d0 ]]; then
+      check_fail "private Turnip lacks KGSL support: $private_vk (run termux-compat/build-arch-turnip.sh)"
+    else
+      info "private Turnip is DRM-only (no KGSL device)"
+    fi
+  else
+    info "private Turnip not installed yet"
+  fi
+  if [[ -f "$vulkan_dir/freedreno_icd.aarch64.json" ]]; then
+    local icd_lib=""
+    icd_lib="$(icd_library_path "$vulkan_dir/freedreno_icd.aarch64.json" || true)"
+    if [[ $icd_lib == "$libs_dir/"* ]]; then
+      check_pass "private freedreno ICD uses the private driver: $icd_lib"
+    elif [[ -n $icd_lib ]]; then
+      check_fail "private freedreno ICD points outside rootfs-libs: $icd_lib"
+    fi
+  fi
+  runtime_env="$priv_dir/runtime.env"
+  if [[ -f $runtime_env ]]; then
+    if grep -q '^export VK_ICD_FILENAMES=.*/libexec/mango-termux/vulkan/icd.d/' "$runtime_env" &&
+       grep -q '^export VK_DRIVER_FILES=.*/libexec/mango-termux/vulkan/icd.d/' "$runtime_env"; then
+      check_pass "runtime env pins the private Vulkan ICD"
+    else
+      check_fail "runtime env does not pin the private Vulkan ICD"
+    fi
+    if grep -q '^export TU_DEBUG=' "$runtime_env" &&
+       grep -q '^export MESA_VK_WSI_PRESENT_MODE=' "$runtime_env"; then
+      check_pass "runtime env sets Turnip/WSI tuning"
+    else
+      check_fail "runtime env is missing TU_DEBUG or MESA_VK_WSI_PRESENT_MODE"
+    fi
+    if grep -q '^export NOCTALIA_HWA=1' "$runtime_env"; then
+      check_pass "runtime env reports hardware acceleration"
+    elif [[ -e /dev/kgsl-3d0 ]]; then
+      check_fail "runtime env reports no hardware acceleration (KGSL is present)"
+    fi
+  fi
+  if [[ -x "$priv_dir/gpu-probe" ]]; then
+    local probe_out
+    probe_out="$(mktemp "$TMPDIR/.gpu-probe.XXXXXX" 2>/dev/null || printf '%s\n' "$TMPDIR/.gpu-probe.out")"
+    if "$priv_dir/gpu-probe" --check >"$probe_out" 2>&1; then
+      check_pass "GPU probe: $(sed -n 's/^GL_RENDERER:[[:space:]]*//p' "$probe_out" | head -1)"
+    else
+      check_fail "GPU probe: $(sed -n 's/^GL_RENDERER:[[:space:]]*//p' "$probe_out" | head -1)"
+      sed 's/^/  /' "$probe_out" >&2 || true
+    fi
+    rm -f "$probe_out"
+  else
+    info "GPU probe not installed yet (mango-gpu-probe)"
+  fi
+  for entry in \
+    "$ROOTFS/usr/lib/libvulkan_freedreno.so" \
+    "$ROOTFS/usr/lib/libvulkan_lvp.so" \
+    "$ROOTFS/usr/bin/vulkaninfo" \
+    "$ROOTFS/usr/bin/eglinfo"; do
+    if [[ -e $entry ]]; then
+      check_pass "rootfs HWA file: $entry"
+    else
+      info "optional rootfs HWA file missing: $entry"
+    fi
+  done
 
   if [[ -e $rootfs/usr/lib/libstdc++.so.6 ]]; then
     check_pass "rootfs libstdc++: $rootfs/usr/lib/libstdc++.so.6"
@@ -2389,6 +2787,7 @@ run_check() {
 
 if ((!check_only)); then
   ensure_termux_packages
+  ensure_session_kgsl
 fi
 
 if ! resolve_runtime_rootfs; then
@@ -2414,6 +2813,11 @@ if ((check_only)); then
 fi
 
 info "Noctalia rootfs: $ROOTFS"
+
+if ((!check_only)); then
+  ensure_rootfs_packages
+  ensure_kgsl_turnip || true
+fi
 
 if [[ -z ${SYSTEM_TERMUX_LOADER:-} ]]; then
   SYSTEM_TERMUX_LOADER="$(find_system_termux_loader || true)"
@@ -2445,7 +2849,9 @@ migrate_walls_and_settings
 patch_start_shim
 patch_mics_config
 ensure_mics_source
+ensure_low_end_gpu_config
 install_launchers
+install_gpu_probe
 ensure_noctalia_child_command
 ensure_mango_terminal_env
 if ((do_integrate)); then
