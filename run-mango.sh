@@ -313,6 +313,17 @@ case "$MANGO_GPU_MODEL" in
 esac
 export MANGO_LOW_END_GPU
 
+# Apply low-end GPU tuning config (shared with the Noctalia installer) so that
+# the profile is also applied on session start, even without reinstalling.
+if [[ "$MANGO_LOW_END_GPU" == "1" && -r "$script_dir/install-noctalia-termux.sh" ]]; then
+  check_only=1
+  # shellcheck disable=SC1090
+  . "$script_dir/install-noctalia-termux.sh" 2>/dev/null || true
+  if command -v ensure_low_end_gpu_config >/dev/null 2>&1; then
+    ensure_low_end_gpu_config || true
+  fi
+fi
+
 priv_bin="$prefix/lib/mango-termux/mango"
 
 # Xwayland on Android: DRI3/DRM ioctls can abort the X socket with

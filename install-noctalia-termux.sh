@@ -2332,8 +2332,10 @@ ensure_low_end_gpu_config() {
   }
   {
     printf '# Auto-generated for fill-rate limited Adreno GPUs (%s).\n' "$model"
-    printf '# The multi-pass backdrop blur is the most expensive effect on\n'
-    printf '# Adreno 610-class hardware; disable it to keep popups smooth.\n'
+    printf '# The multi-pass backdrop blur, shadows and animations are the most\n'
+    printf '# expensive effects on Adreno 610-class hardware; disable them to keep\n'
+    printf '# popups and window management smooth.  border_radius is intentionally\n'
+    printf '# left untouched.\n'
     printf 'blur=0\n'
     printf 'blur_layer=0\n'
     printf 'blur_optimized=1\n'
@@ -2343,6 +2345,18 @@ ensure_low_end_gpu_config() {
     printf 'blur_params_brightness=0.9\n'
     printf 'blur_params_contrast=0.9\n'
     printf 'blur_params_saturation=1.0\n'
+    printf 'shadows=0\n'
+    printf 'layer_shadows=0\n'
+    printf 'shadow_only_floating=1\n'
+    # Animations: keep them enabled but extremely short so they are nearly
+    # instant yet still present; layer animations are disabled entirely.
+    printf 'animations=1\n'
+    printf 'layer_animations=0\n'
+    printf 'animation_duration_move=50\n'
+    printf 'animation_duration_open=50\n'
+    printf 'animation_duration_close=50\n'
+    printf 'animation_duration_tag=50\n'
+    printf 'animation_duration_focus=0\n'
   } >"$tmp" 2>/dev/null || {
     rm -f "$tmp"
     warn "cannot write $tmp"
@@ -2388,6 +2402,80 @@ ensure_low_end_gpu_config() {
     return 0
   fi
   info "enabled low-end GPU tuning in: $conf"
+}
+
+# Reduce render load inside the Noctalia shell itself when the GPU is
+# fill-rate limited.  Writes best-effort performance keys into Noctalia's
+# settings.toml; unknown keys are simply ignored by Noctalia.
+ensure_noctalia_low_end() {
+  local model low_end=0
+  model="$(detect_gpu_model)"
+  gpu_is_low_end "$model" && low_end=1
+  ((low_end)) || return 0
+  if [[ ${NOCTALIA_SKIP_GPU_TUNING:-0} == 1 ]]; then
+    return 0
+  fi
+
+  local file tmp section_written=0
+  for file in "$HOME/.local/state/noctalia/settings.toml" \
+              "$HOME/.config/noctalia/settings.toml"; do
+    [[ -f $file ]] || continue
+    tmp="$(mktemp "${file}.tmp.XXXXXX" 2>/dev/null)" || {
+      warn "cannot create temporary file for: $file"
+      continue
+    }
+    if ! awk -v section_written="$section_written" '
+      BEGIN { in_effects = 0; in_shell = 0; effects_done = 0; shell_done = 0 }
+      /^\[effects\][[:space:]]*$/ { in_effects = 1; in_shell = 0; print; next }
+      /^\[shell\][[:space:]]*$/ { in_shell = 1; in_effects = 0; print; next }
+      /^\[/ { in_effects = 0; in_shell = 0 }
+      in_effects && /^[[:space:]]*blur[[:space:]]*=/ { print "blur = false"; next }
+      in_effects && /^[[:space:]]*shadows[[:space:]]*=/ { print "shadows = false"; next }
+      in_effects && !effects_done && /^[[:space:]]*[^[:space:]]/ {
+        print "blur = false"
+        print "shadows = false"
+        effects_done = 1
+      }
+      in_shell && /^[[:space:]]*animations[[:space:]]*=/ { print "animations = false"; next }
+      in_shell && !shell_done && /^[[:space:]]*[^[:space:]]/ {
+        print "animations = false"
+        shell_done = 1
+      }
+      { print }
+      END {
+        if (!effects_done) {
+          print ""
+          print "[effects]"
+          print "blur = false"
+          print "shadows = false"
+        }
+        if (!shell_done) {
+          print ""
+          print "[shell]"
+          print "animations = false"
+        }
+      }
+    ' "$file" >"$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      warn "cannot rewrite Noctalia settings: $file"
+      continue
+    fi
+    if cmp -s "$file" "$tmp"; then
+      rm -f "$tmp"
+      continue
+    fi
+    chmod --reference="$file" "$tmp" 2>/dev/null || true
+    if ! backup_once "$file"; then
+      rm -f "$tmp"
+      continue
+    fi
+    if ! mv "$tmp" "$file" 2>/dev/null; then
+      rm -f "$tmp"
+      warn "cannot replace: $file"
+      continue
+    fi
+    info "applied low-end GPU tuning to Noctalia settings: $file"
+  done
 }
 
 run_mango_integrate() {
@@ -2801,6 +2889,7 @@ patch_start_shim
 patch_mics_config
 ensure_mics_source
 ensure_low_end_gpu_config
+ensure_noctalia_low_end
 install_launchers
 install_gpu_probe
 ensure_noctalia_child_command
