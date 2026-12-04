@@ -198,12 +198,29 @@ tui_draw_item() {
 
 # Read one keypress from /dev/tty, handling ANSI escape sequences for arrow keys.
 # Uses read -rsn1 -t 0.1 for escape-sequence parts so a lone Esc does not hang.
+# Termux/Android on-screen keyboard sends \r (not \n) for Enter; also handle
+# empty string and alternative CSI sequences \x1bOA / \x1bOB.
 tui_get_key() {
+  # Disable exit-on-error inside this subshell so read() timeouts do not abort.
+  set +e 2>/dev/null || true
   local key="" k2="" k3=""
   IFS= read -rsn1 key <"$TUI_TTY" || true
+  # Empty string can occur on some terminals for Enter
+  if [[ -z "$key" ]]; then
+    printf 'ENTER'
+    return
+  fi
   if [[ $key == $'\x1b' ]]; then
     IFS= read -rsn1 -t 0.1 k2 <"$TUI_TTY" || true
     if [[ $k2 == '[' ]]; then
+      IFS= read -rsn1 -t 0.1 k3 <"$TUI_TTY" || true
+      case $k3 in
+        A|OA) printf 'UP' ;;
+        B|OB) printf 'DOWN' ;;
+        *) printf 'ESC' ;;
+      esac
+    elif [[ $k2 == 'O' ]]; then
+      # \x1bOA / \x1bOB arrow keys (some terminals)
       IFS= read -rsn1 -t 0.1 k3 <"$TUI_TTY" || true
       case $k3 in
         A) printf 'UP' ;;
