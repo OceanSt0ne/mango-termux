@@ -164,6 +164,13 @@ runtime_libs=(
   "libLLVM.so.*"
   "libgbm.so.1"
   "libxml2.so.16"
+  "libglib-2.0.so.0"
+  "libgobject-2.0.so.0"
+  "libgio-2.0.so.0"
+  "libgmodule-2.0.so.0"
+  "libgthread-2.0.so.0"
+  "libpcre2-8.so.0"
+  "libmount.so.1"
   "libstdc++.so.6"
   "libgcc_s.so.1"
   "libz.so.1"
@@ -510,7 +517,7 @@ bootstrap_rootfs() {
   fi
   info "Installing Noctalia in archlinuxarm..."
   proot-distro login archlinuxarm -- \
-    bash -lc 'pacman -Syu --noconfirm && pacman -S --needed --noconfirm noctalia' ||
+    bash -lc 'pacman -Syu --noconfirm --disable-sandbox && pacman -S --needed --noconfirm --disable-sandbox noctalia' ||
     die "Noctalia installation in archlinuxarm failed"
 }
 
@@ -544,7 +551,7 @@ ensure_rootfs_packages() {
   else
     info "installing rootfs HWA packages: mesa vulkan-freedreno vulkan-swrast vulkan-tools"
     if ! proot-distro login "$container" -- \
-         pacman -Sy --noconfirm --needed \
+         pacman -Sy --noconfirm --needed --disable-sandbox \
          mesa vulkan-freedreno vulkan-swrast vulkan-tools; then
       warn "could not install rootfs HWA packages (continuing)"
     fi
@@ -553,7 +560,7 @@ ensure_rootfs_packages() {
   # required for rendering, so a failure here is not fatal.
   if ! proot-distro login "$container" -- pacman -Q mesa-utils >/dev/null 2>&1; then
     proot-distro login "$container" -- \
-      pacman -Sy --noconfirm --needed mesa-utils >/dev/null 2>&1 ||
+      pacman -Sy --noconfirm --needed --disable-sandbox mesa-utils >/dev/null 2>&1 ||
       warn "could not install mesa-utils in the rootfs (diagnostics only)"
   fi
 }
@@ -881,7 +888,7 @@ install_private_vulkan() {
      [[ $ROOTFS == *"/containers/archlinuxarm/rootfs" ||
         $ROOTFS == *"/installed-rootfs/archlinuxarm" ]]; then
     info "installing vulkan-swrast in the rootfs for the lvp fallback"
-    proot-distro login archlinuxarm -- pacman -S --needed --noconfirm vulkan-swrast ||
+    proot-distro login archlinuxarm -- pacman -S --needed --noconfirm --disable-sandbox vulkan-swrast ||
       warn "could not install vulkan-swrast in the rootfs"
     if [[ -f "$ROOTFS/usr/lib/libvulkan_lvp.so" ]]; then
       lvp_src="$ROOTFS/usr/lib/libvulkan_lvp.so"

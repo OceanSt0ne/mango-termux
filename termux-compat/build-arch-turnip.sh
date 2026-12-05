@@ -20,9 +20,19 @@ if ! command -v pacman >/dev/null 2>&1; then
 fi
 
 echo "==> Installing Mesa build dependencies"
-pacman -S --needed --noconfirm \
+pacman -S --needed --noconfirm --disable-sandbox \
   meson ninja curl python-mako python-yaml python-packaging \
-  python-setuptools glslang libclc pkgconf
+  python-setuptools glslang libclc pkgconf libxrandr gcc
+
+# sccache may be injected as the CMake compiler launcher; its default temp
+# directory (/data/local/tmp) is not visible inside the proot.
+export TMPDIR=/tmp
+export SCCACHE_DIR="$HOME/.cache/sccache"
+mkdir -p "$SCCACHE_DIR"
+
+# Use the rootfs toolchain, not the Termux/Android clang that is also on PATH.
+export CC=gcc
+export CXX=g++
 
 mesa_version="$(pacman -Q mesa | awk '{print $2}')"
 mesa_version="${mesa_version#*:}"
@@ -42,8 +52,9 @@ if [[ ! -d "mesa-$mesa_version" ]]; then
 fi
 cd "mesa-$mesa_version"
 
-if [[ ! -d build ]]; then
+if [[ ! -f build/build.ninja ]] || grep -q 'sccache' build/build.ninja; then
   echo "==> Configuring Turnip with KGSL"
+  rm -rf build
   meson setup build \
     --prefix=/usr \
     --buildtype=release \
