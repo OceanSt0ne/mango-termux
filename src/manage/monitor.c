@@ -26,6 +26,7 @@
 #include <scenefx/render/fx_renderer/fx_renderer.h>
 #include <scenefx/types/wlr_scene.h>
 #include <unistd.h>
+#include <xcb/xcb.h>
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
 #include <wlr/backend/session.h>
@@ -662,6 +663,42 @@ bool apply_rule_to_state(Monitor *m, const ConfigMonitorRule *rule,
 	return mode_set;
 }
 
+/* Match the X11 output to the host root window. Termux:X11 resizes its root
+ * asynchronously, and wlroots otherwise keeps the 1024x768 default mode. */
+static bool x11_root_size(uint16_t *width, uint16_t *height) {
+	const char *display = server.host_x11_display[0] != '\0'
+							 ? server.host_x11_display
+							 : NULL;
+	xcb_connection_t *conn = xcb_connect(display, NULL);
+	if (xcb_connection_has_error(conn)) {
+		xcb_disconnect(conn);
+		return false;
+	}
+
+	xcb_screen_iterator_t screens =
+		xcb_setup_roots_iterator(xcb_get_setup(conn));
+	if (screens.rem == 0) {
+		xcb_disconnect(conn);
+		return false;
+	}
+
+	xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(
+		conn, xcb_get_geometry(conn, screens.data->root), NULL);
+	if (geom == NULL) {
+		xcb_disconnect(conn);
+		return false;
+	}
+
+	bool ok = geom->width > 0 && geom->height > 0;
+	if (ok) {
+		*width = geom->width;
+		*height = geom->height;
+	}
+	free(geom);
+	xcb_disconnect(conn);
+	return ok;
+}
+
 void handle_new_output(struct wl_listener *listener, void *data) {
 	struct wlr_output *wlr_output = data;
 	const ConfigMonitorRule *r;
@@ -759,6 +796,12 @@ void handle_new_output(struct wl_listener *listener, void *data) {
 			wlr_output_preferred_mode(wlr_output);
 		if (preferred_mode) {
 			wlr_output_state_set_mode(&pending, preferred_mode);
+		} else if (wlr_output_is_x11(wlr_output)) {
+			uint16_t root_width = 0, root_height = 0;
+			if (x11_root_size(&root_width, &root_height)) {
+				wlr_output_state_set_custom_mode(&pending, root_width,
+												 root_height, 0);
+			}
 		} else {
 			struct wlr_output_state custom_test_mode;
 			wlr_output_state_init(&custom_test_mode);

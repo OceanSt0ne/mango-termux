@@ -123,7 +123,7 @@ driver="${MANGO_DRIVER:-}"
 # controlling terminal) so the menu is visible even when stdout is redirected.
 # Fall back to stderr when /dev/tty is unavailable (e.g. under timeout or in
 # a non-interactive context).
-if [[ -w /dev/tty ]]; then
+if [[ -t 0 && -w /dev/tty ]]; then
   TUI_TTY="/dev/tty"
 else
   TUI_TTY="/dev/stderr"
@@ -131,7 +131,7 @@ fi
 
 restore_cursor() {
   printf '\033[?25h' >"$TUI_TTY" 2>/dev/null  # show cursor
-  stty echo 2>/dev/null || true
+  [[ -t 0 ]] && stty echo 2>/dev/null || true
 }
 trap 'restore_cursor' EXIT INT TERM
 
@@ -968,6 +968,10 @@ detect_terminal() {
     printf '%s\n' "$private_dir/noctalia-terminal"
     return 0
   fi
+  if [[ -x "$PREFIX/bin/noctalia-terminal" ]]; then
+    printf '%s\n' "$PREFIX/bin/noctalia-terminal"
+    return 0
+  fi
   local candidate
   for candidate in foot kitty ghostty alacritty wezterm xterm; do
     if command -v "$candidate" >/dev/null 2>&1; then
@@ -1092,6 +1096,26 @@ apply_integrations() {
   return 0
 }
 
+install_wlroots_termux() {
+  [[ "$install_noctalia" == 1 ]] || return 0
+  [[ "${MANGO_SKIP_WLROOTS_TERMUX:-0}" == "1" ]] && return 0
+
+  local dir="${MANGO_WLROOTS_DIR:-$HOME/wlroots-termux}"
+  info ""
+  info "==> Building and installing custom wlroots-termux"
+  if [[ ! -x "$dir/build-termux.sh" ]]; then
+    rm -rf "$dir"
+    if ! git clone https://github.com/OceanSt0ne/wlroots-termux.git "$dir"; then
+      warn "could not clone wlroots-termux; Noctalia may spam 'No free output buffer slot'"
+      return 0
+    fi
+  fi
+  if ! (cd "$dir" && ./build-termux.sh); then
+    warn "wlroots-termux build failed; Noctalia may spam 'No free output buffer slot'"
+  fi
+  return 0
+}
+
 install_mango() {
   info ""
   info "==> Building and installing MangoWM"
@@ -1139,6 +1163,7 @@ else
 fi
 
 write_profile
+install_wlroots_termux
 install_mango
 install_noctalia_stack
 apply_integrations
