@@ -50,7 +50,8 @@ Noctalia is optional. MangoWM is installed and runs independently (see
   automatically; it installs into the Arch rootfs and keeps a backup at
   `$ROOTFS/root/libEGL_mesa.so.0.0.0.orig`.
 - `MESA_VK_WSI_DEBUG=sw` in `$PREFIX/libexec/mango-termux/runtime.env`, plus
-  `MANGO_NO_DMABUF=0` and `WLR_SHM_8BIT_ONLY=1` exported by `run-mango.sh` (see section 5.1).
+  `MANGO_NO_DMABUF=0`, `WLR_SHM_8BIT_ONLY=1`, and `GDK_DEBUG=gl-no-dmabuf` exported by
+  `run-mango.sh` (see section 5.1).
 - A usable rootfs containing `usr/bin/noctalia`, `lib/ld-linux-aarch64.so.1`,
   `usr/lib/libstdc++.so.6`, and `usr/share/noctalia/assets`; all four are required.
 - The Termux glibc loader at `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, provided by `glibc-runner`
@@ -233,6 +234,10 @@ never shows the image rendered by Zink — the Noctalia layer comes out black or
 - `run-mango.sh` exports `MANGO_NO_DMABUF=0` (boolean: `0/false/no/off` keeps
   `zwp_linux_dmabuf_v1`, any truthy value disables it) and `WLR_SHM_8BIT_ONLY=1` (restricts `wl_shm`
   to 8-bit `ARGB8888`/`XRGB8888`, so Mesa picks an 8-bit config instead of a 10-bit one).
+- `run-mango.sh` also appends `gl-no-dmabuf` to `GDK_DEBUG` so GTK4 applications avoid the KGSL
+  dmabuf import path (`MESA: error: fd_bo_dmabuf ...`, `failed to import dmabuf`). Set
+  `MANGO_GTK_NO_DMABUF=0` to restore GTK's normal probing. Ghostty 1.4 overwrites `GDK_DEBUG` during
+  startup, so it may still log its first fallback before switching to CPU presentation.
 
 The installer checks the system loader (`$PREFIX/glibc/lib/ld-linux-aarch64.so.1`) and copies it
 into `$PREFIX/libexec/mango-termux/termux-glibc-libs/`, together with base glibc library links. It

@@ -21,6 +21,8 @@
 #                          0 = stable no-glamor server with indirect GLX
 #   MANGO_X11_INPUT_PREFS  Termux:X11 input preferences applied at startup
 #                          (default: "touchMode:1", empty skips)
+#   MANGO_GTK_NO_DMABUF    0 = let GTK4 probe dmabuf; default 1 appends
+#                          gl-no-dmabuf to GDK_DEBUG to avoid KGSL import errors
 #   MANGO_RESTART          1 = stop a running mango before starting a new one
 set -euo pipefail
 
@@ -65,7 +67,20 @@ export SHELL
 : "${ELECTRON_OZONE_PLATFORM_HINT:=auto}"
 : "${XDG_CURRENT_DESKTOP:=mango}"
 : "${XDG_SESSION_TYPE:=wayland}"
-export MOZ_ENABLE_WAYLAND GDK_BACKEND QT_QPA_PLATFORM SDL_VIDEODRIVER
+# Termux GTK4 is built without dmabuf texture import support. On KGSL every
+# attempt to import an EGL dmabuf fails and logs a MESA error plus a GTK
+# fallback warning. Keep GTK4's GL renderer on the CPU-presentation path.
+# Set MANGO_GTK_NO_DMABUF=0 to restore GTK's normal dmabuf probing.
+if [[ "${MANGO_GTK_NO_DMABUF:-1}" != "0" &&
+      "${MANGO_GTK_NO_DMABUF:-1}" != "false" &&
+      "${MANGO_GTK_NO_DMABUF:-1}" != "no" &&
+      "${MANGO_GTK_NO_DMABUF:-1}" != "off" ]]; then
+  case ",${GDK_DEBUG:-}," in
+    *,gl-no-dmabuf,*) ;;
+    *) GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}gl-no-dmabuf" ;;
+  esac
+fi
+export MOZ_ENABLE_WAYLAND GDK_BACKEND GDK_DEBUG QT_QPA_PLATFORM SDL_VIDEODRIVER
 export ELECTRON_OZONE_PLATFORM_HINT XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 
 # Make sure the Termux prefix is searchable even when the caller inherited a
@@ -543,6 +558,7 @@ persist_session_env() {
       XDG_SESSION_TYPE \
       MOZ_ENABLE_WAYLAND \
       GDK_BACKEND \
+      GDK_DEBUG \
       QT_QPA_PLATFORM \
       SDL_VIDEODRIVER \
       ELECTRON_OZONE_PLATFORM_HINT; do
