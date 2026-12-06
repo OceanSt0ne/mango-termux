@@ -3,7 +3,17 @@
 # Launch mango in Termux using the wlroots X11 backend and Termux:X11.
 #
 # Usage:
-#   run-mango.sh [--restart] [mango options...]
+#   mango-termux [OPTIONS] [mango options...]
+#
+#   -h, --help        Show this help and exit.
+#   -v, --version     Show the wrapper and installed mango versions and exit.
+#       --doctor      Print environment diagnostics without starting a session.
+#       --info        Alias for --doctor.
+#       --gpu-probe   Print the detected GPU, ICD and real GL renderer.
+#       --restart     Replace a running MangoWM session.
+#
+# Other MangoWM options (-d, -c FILE, -s CMD, -r FD, -p) are passed through
+# unchanged. Unknown options are rejected before any X11/Wayland setup.
 #
 # This script is safe to run again after closing/reopening the Termux app.
 # It detects an already running mango instance, recreates stale wayland
@@ -27,6 +37,11 @@
 #   MANGO_RESTART          1 = stop a running mango before starting a new one
 set -euo pipefail
 
+# Fallback for an installed copy, which has no meson.build next to it. Keep this
+# in sync with project(version) in meson.build; a source checkout reads the
+# value from meson.build below, so local runs never report a stale version.
+MANGO_TERMUX_VERSION="0.19.11"
+
 # Resolve the script location so dev fallbacks work from any cwd and through
 # symlinks. The installed copy normally uses the private GPU binary below.
 self_path="$0"
@@ -34,6 +49,15 @@ if command -v readlink >/dev/null 2>&1; then
   self_path="$(readlink -f "$0" 2>/dev/null || printf '%s\n' "$0")"
 fi
 script_dir="$(cd "$(dirname "$self_path")" && pwd)"
+
+wrapper_version() {
+  local version="$MANGO_TERMUX_VERSION" source_version=""
+  if [[ -r "$script_dir/meson.build" ]]; then
+    source_version="$(sed -n "s/^[[:space:]]*version[[:space:]]*:[[:space:]]*'\([^']*\)'.*/\1/p" "$script_dir/meson.build" | head -1)"
+    [[ -n "$source_version" ]] && version="$source_version"
+  fi
+  printf '%s\n' "$version"
+}
 
 prefix="${PREFIX:-/data/data/com.termux/files/usr}"
 
@@ -252,28 +276,209 @@ run_gpu_probe() {
   return 0
 }
 
-case "${1:-}" in
-  --gpu-probe)
-    shift
-    run_gpu_probe "$@"
-    exit $?
+# Detect the Adreno model once and export it to the session. Adreno 610-class
+# parts need lighter effects and TU_DEBUG=noconform (without sysmem). This runs
+# before CLI dispatch so --doctor and a normal session report the same values.
+detect_kgsl_gpu_model() {
+  local model=""
+  if [[ -r /sys/class/kgsl/kgsl-3d0/gpu_model ]]; then
+    model="$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || true)"
+  fi
+  printf '%s\n' "${model//[[:space:]]/}"
+}
+MANGO_GPU_MODEL="${MANGO_GPU_MODEL:-$(detect_kgsl_gpu_model)}"
+export MANGO_GPU_MODEL
+case "$MANGO_GPU_MODEL" in
+  *Adreno4*|*Adreno5*|*Adreno6[0-2][0-9]*|*A4[0-9][0-9]*|*A5[0-9][0-9]*|*A6[0-2][0-9]*)
+    MANGO_LOW_END_GPU=1
     ;;
-  --help|-h)
-    cat <<'EOF'
-Usage: mango-termux [--restart] [--gpu-probe [--check]] [mango options...]
-
-  --restart          Replace a running MangoWM session.
-  --gpu-probe        Print the detected GPU, ICD and real GL renderer.
-  --gpu-probe --check
-                     Return non-zero when KGSL is present but software
-                     rendering would be used.
-
-Environment overrides: MANGO_TERMUX_RENDERER, MANGO_X11_DISPLAY,
-MANGO_BACKEND, MANGO_XWAYLAND_GLAMOR.
-EOF
-    exit 0
+  *)
+    MANGO_LOW_END_GPU=0
     ;;
 esac
+export MANGO_LOW_END_GPU
+
+resolve_mango_binary() {
+  if [[ -n "${MANGO_BIN:-}" ]]; then
+    printf '%s\n' "$MANGO_BIN"
+  elif [[ -x "$prefix/bin/mango" ]]; then
+    printf '%s\n' "$prefix/bin/mango"
+  elif [[ -x "$prefix/lib/mango-termux/mango" ]]; then
+    printf '%s\n' "$prefix/lib/mango-termux/mango"
+  elif [[ -x "$script_dir/build/mango" ]]; then
+    printf '%s\n' "$script_dir/build/mango"
+  else
+    command -v mango 2>/dev/null || true
+  fi
+}
+
+print_version() {
+  local bin out
+  printf 'mango-termux %s\n' "$(wrapper_version)"
+  bin="$(resolve_mango_binary)"
+  if [[ -z "$bin" || ! -x "$bin" ]]; then
+    printf 'mango: not installed (set MANGO_BIN or run setup.sh)\n'
+    return 0
+  fi
+  printf 'mango binary: %s\n' "$bin"
+  if out="$(timeout 5 "$bin" -v 2>&1)"; then
+    printf '%s\n' "$out"
+  else
+    printf 'mango: version check failed: %s\n' "${out:-unknown error}"
+  fi
+}
+
+print_doctor() {
+  local backend renderer driver noctalia native noctalia_state
+  backend="${MANGO_BACKEND:-x11}"
+  renderer="${MANGO_TERMUX_RENDERER:-}"
+  if [[ -z "$renderer" ]]; then
+    case "${MANGO_TERMUX_GPU:-}" in
+      0) renderer=pixman ;;
+      1|ahb) renderer=ahb ;;
+      *) renderer=turnip ;;
+    esac
+  fi
+  driver="${MANGO_DRIVER:-auto}"
+  noctalia_state="disabled"
+  [[ "${MANGO_WITH_NOCTALIA:-0}" == "1" ]] && noctalia_state="enabled"
+
+  printf 'mango-termux: %s\n' "$(wrapper_version)"
+  printf 'Backend: %s (WLR_BACKENDS=%s)\n' \
+    "$backend" "${WLR_BACKENDS:-$backend}"
+  printf 'X11 backend command: %s\n' "$x11_command"
+  printf 'X11 display: %s\n' "${MANGO_X11_DISPLAY:-${DISPLAY:-:0}}"
+  printf 'Renderer: %s\n' "$renderer"
+  printf 'Driver: %s\n' "$driver"
+  printf 'GPU: %s (KGSL=%s, low-end=%s)\n' \
+    "${MANGO_GPU_MODEL:-unknown}" \
+    "$([[ -e /dev/kgsl-3d0 ]] && echo yes || echo no)" \
+    "$([[ "$MANGO_LOW_END_GPU" == "1" ]] && echo yes || echo no)"
+  printf 'Noctalia: %s (MANGO_WITH_NOCTALIA=%s)\n' \
+    "$noctalia_state" "${MANGO_WITH_NOCTALIA:-unset}"
+
+  noctalia="$(command -v noctalia 2>/dev/null || true)"
+  printf 'Noctalia binary: %s\n' "${noctalia:-not found}"
+  native="$prefix/libexec/mango-termux/noctalia-native"
+  printf 'Noctalia native: %s\n' \
+    "$([[ -x "$native" ]] && echo "$native" || echo not found)"
+
+  printf 'mango binary: %s\n' "$(resolve_mango_binary || echo not found)"
+  printf '\nGPU probe:\n'
+  run_gpu_probe || true
+}
+
+usage() {
+  cat <<'EOF'
+Usage: mango-termux [OPTIONS] [mango options...]
+
+Options:
+  -h, --help          Show this help and exit.
+  -v, --version       Show the mango-termux and installed mango versions.
+      --doctor, --info
+                      Print environment diagnostics without starting a session.
+      --gpu-probe     Print the detected GPU, ICD and real GL renderer.
+      --gpu-probe --check
+                      Return non-zero when KGSL is present but software
+                      rendering would be used.
+      --restart       Replace a running MangoWM session.
+      --              Pass the remaining arguments to mango unchanged.
+
+MangoWM options passed through unchanged:
+  -d                  Enable mango debug logging.
+  -c FILE             Use a custom mango configuration file.
+  -s COMMAND          Run a startup command.
+  -r FD               Write a readiness byte to file descriptor FD.
+  -p                  Check the mango configuration and exit.
+
+Unknown options are rejected before any X11/Wayland setup.
+
+Environment overrides: MANGO_TERMUX_RENDERER, MANGO_X11_DISPLAY,
+MANGO_BACKEND, MANGO_XWAYLAND_GLAMOR, MANGO_BIN, MANGO_X11_CMD.
+EOF
+}
+
+mango_args=()
+while (($#)); do
+  case "$1" in
+    -v|--version)
+      print_version
+      exit 0
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --doctor|--info)
+      print_doctor
+      exit 0
+      ;;
+    --gpu-probe)
+      shift
+      probe_check=0
+      if [[ "${1:-}" == "--check" ]]; then
+        probe_check=1
+        shift
+      fi
+      if (($#)); then
+        echo "error: unexpected argument after --gpu-probe: $1" >&2
+        exit 2
+      fi
+      if ((probe_check)); then
+        run_gpu_probe --check || exit $?
+      else
+        run_gpu_probe || exit $?
+      fi
+      exit 0
+      ;;
+    --restart)
+      MANGO_RESTART=1
+      shift
+      ;;
+    --)
+      shift
+      mango_args+=("$@")
+      break
+      ;;
+    -d|-p)
+      mango_args+=("$1")
+      shift
+      ;;
+    -c|-s|-r)
+      if (($# < 2)); then
+        echo "error: $1 requires an argument" >&2
+        echo "Try '$0 --help'." >&2
+        exit 2
+      fi
+      mango_args+=("$1" "$2")
+      shift 2
+      ;;
+    -c?*|-s?*|-r?*)
+      mango_args+=("$1")
+      shift
+      ;;
+    -[dp]*)
+      if [[ "$1" =~ ^-[dp]+$ ]]; then
+        mango_args+=("$1")
+        shift
+      else
+        echo "error: unknown option: $1" >&2
+        echo "Try '$0 --help'." >&2
+        exit 2
+      fi
+      ;;
+    -*)
+      echo "error: unknown option: $1" >&2
+      echo "Try '$0 --help'." >&2
+      exit 2
+      ;;
+    *)
+      echo "error: unexpected argument: $1" >&2
+      echo "Try '$0 --help'." >&2
+      exit 2
+      ;;
+  esac
+done
 
 if [[ -n $prefix_warning ]]; then
   echo "warning: $prefix_warning" >&2
@@ -318,27 +523,6 @@ export XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODE
 : "${LANG:=C.UTF-8}"
 : "${LC_ALL:=C.UTF-8}"
 export LANG LC_ALL
-
-# Detect the Adreno model once and export it to the session. Adreno 610-class
-# parts need lighter effects and TU_DEBUG=noconform (without sysmem).
-detect_kgsl_gpu_model() {
-  local model=""
-  if [[ -r /sys/class/kgsl/kgsl-3d0/gpu_model ]]; then
-    model="$(cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || true)"
-  fi
-  printf '%s\n' "${model//[[:space:]]/}"
-}
-MANGO_GPU_MODEL="${MANGO_GPU_MODEL:-$(detect_kgsl_gpu_model)}"
-export MANGO_GPU_MODEL
-case "$MANGO_GPU_MODEL" in
-  *Adreno4*|*Adreno5*|*Adreno6[0-2][0-9]*|*A4[0-9][0-9]*|*A5[0-9][0-9]*|*A6[0-2][0-9]*)
-    MANGO_LOW_END_GPU=1
-    ;;
-  *)
-    MANGO_LOW_END_GPU=0
-    ;;
-esac
-export MANGO_LOW_END_GPU
 
 # Apply low-end GPU tuning config (shared with the Noctalia installer) so that
 # the profile is also applied on session start, even without reinstalling.
@@ -525,10 +709,7 @@ export MANGO_NO_DMABUF=0
 # to pick 8-bit configs (Config ID 26) instead of 10-bit (Config ID 1).
 export WLR_SHM_8BIT_ONLY=1
 
-if [[ "${1:-}" == "--restart" ]]; then
-  MANGO_RESTART=1
-  shift
-fi
+# Restart was parsed with the other CLI arguments above.
 
 : "${XDG_RUNTIME_DIR:=${TMPDIR:-$prefix/tmp}}"
 export XDG_RUNTIME_DIR
@@ -1067,7 +1248,7 @@ if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
   echo "Starting mango (restart) — live logs below (Ctrl+C to stop)..." >&2
   echo "Log file: $LOG_FILE" >&2
 
-  "$bin" "$@" < /dev/null >>"$LOG_FILE" 2>&1 &
+  "$bin" "${mango_args[@]}" < /dev/null >>"$LOG_FILE" 2>&1 &
   mango_restart_pid=$!
 
   # Bring Termux:X11 to foreground after mango starts rendering
@@ -1086,7 +1267,7 @@ LOG_FILE="$prefix/tmp/mango-session.log"
 echo "Starting mango — live logs below (Ctrl+C to stop)..." >&2
 echo "Log file: $LOG_FILE" >&2
 
-"$bin" "$@" < /dev/null >>"$LOG_FILE" 2>&1 &
+"$bin" "${mango_args[@]}" < /dev/null >>"$LOG_FILE" 2>&1 &
 mango_pid=$!
 
 # Give mango a moment to create its window and send first frame, then bring X11 to front
