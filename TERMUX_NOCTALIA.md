@@ -234,10 +234,11 @@ never shows the image rendered by Zink — the Noctalia layer comes out black or
 - `run-mango.sh` exports `MANGO_NO_DMABUF=0` (boolean: `0/false/no/off` keeps
   `zwp_linux_dmabuf_v1`, any truthy value disables it) and `WLR_SHM_8BIT_ONLY=1` (restricts `wl_shm`
   to 8-bit `ARGB8888`/`XRGB8888`, so Mesa picks an 8-bit config instead of a 10-bit one).
-- `run-mango.sh` also appends `gl-no-dmabuf` to `GDK_DEBUG` so GTK4 applications avoid the KGSL
-  dmabuf import path (`MESA: error: fd_bo_dmabuf ...`, `failed to import dmabuf`). Set
-  `MANGO_GTK_NO_DMABUF=0` to restore GTK's normal probing. Ghostty 1.4 overwrites `GDK_DEBUG` during
-  startup, so it may still log its first fallback before switching to CPU presentation.
+- `run-mango.sh` also appends `gl-no-dmabuf` to `GDK_DEBUG` and `dmabuf` to `GDK_DISABLE` so GTK4
+  applications avoid the KGSL dmabuf import path (`MESA: error: fd_bo_dmabuf ...`, `failed to
+  import dmabuf`). Set `MANGO_GTK_NO_DMABUF=0` to restore GTK's normal probing. Ghostty 1.4
+  overwrites both variables during startup, so it may still log its first fallback before switching
+  to CPU presentation.
 
 The installer checks the system loader (`$PREFIX/glibc/lib/ld-linux-aarch64.so.1`) and copies it
 into `$PREFIX/libexec/mango-termux/termux-glibc-libs/`, together with base glibc library links. It
