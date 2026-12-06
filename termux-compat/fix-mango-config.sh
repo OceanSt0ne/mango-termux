@@ -1,17 +1,18 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Migrate old mango config key names in ~/.config/mango/*.conf.
+# Migrate old mango config key names and binding commands in
+# ~/.config/mango/*.conf.
 #
 # The old names are kept by older mango releases but are reported as unknown
-# keywords by current mango (0.19.x). The script only rewrites the active .conf
-# files, makes a timestamped backup, and then validates the result with
-# `mango -p`.
+# keywords or dispatchers by current mango (0.19.x). The script only rewrites
+# the active .conf files, makes a timestamped backup, and then validates the
+# result with `mango -p`.
 set -euo pipefail
 
 usage() {
 	cat <<'EOF'
 Usage: fix-mango-config.sh [options] [CONFIG_DIR]
 
-Migrate old mango .conf key names to the current 0.19 names.
+Migrate old mango .conf key names and binding commands to current 0.19 syntax.
 
 Options:
   -n, --dry-run       show what would change, do not write files
@@ -106,6 +107,10 @@ declare -A rename=(
 # silently deleting user values.
 obsolete=(ov_tab_mode ov_no_resize drag_tile_small dwindle_smart_resize)
 
+# Old workspace overview binding spelling. 0.19 only knows
+# `toggleworkspaceoverview` and its `all`/`occupied`/`scroll_*` parameters.
+legacy_bind_re='^[[:space:]]*(bind|mousebind|gesturebind|axisbind)=.*toggle_ws_overview'
+
 needs_update=0
 for file in "${files[@]}"; do
 	for old in "${!rename[@]}"; do
@@ -121,6 +126,9 @@ for file in "${files[@]}"; do
 				break
 			fi
 		done
+	fi
+	if grep -qE "$legacy_bind_re" "$file"; then
+		needs_update=1
 	fi
 done
 
@@ -142,6 +150,10 @@ if ((dry_run)); then
 				printf '  %s: remove/comment %s\n' "$file" "$old"
 			fi
 		done
+		if grep -qE "$legacy_bind_re" "$file"; then
+			printf '  %s: toggle_ws_overview,grid_all -> toggleworkspaceoverview,all\n' \
+				"$file"
+		fi
 	done
 	exit 0
 fi
@@ -162,6 +174,10 @@ for file in "${files[@]}"; do
 			"s/^([[:space:]]*)${old}[[:space:]]*=/# \\1${old}=/" \
 			"$file"
 	done
+	sed -i -E \
+		-e '/^[[:space:]]*(bind|mousebind|gesturebind|axisbind)=/s/toggle_ws_overview[[:space:]]*,[[:space:]]*grid_all/toggleworkspaceoverview,all/g' \
+		-e '/^[[:space:]]*(bind|mousebind|gesturebind|axisbind)=/s/toggle_ws_overview/toggleworkspaceoverview/g' \
+		"$file"
 done
 
 echo "Updated ${#files[@]} config file(s)."

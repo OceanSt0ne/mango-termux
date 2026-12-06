@@ -138,7 +138,7 @@ monitor_rule=name:X11-1,scale:1.5
 monitor_rule=name:X11-1,width:1920,height:1080,refresh:60,scale:1
 ```
 
-Reload with `Super+R` or restart with `mango-termux --restart`. Default keybindings include `Super+R` (reload), `Super+M` (quit), `Alt+Q` (close), `Alt+Return` (terminal), and `Alt+F` (fullscreen). Workspace Overview can be bound with `bind=SUPER,Tab,toggleworkspaceoverview,all`; see [docs/window-management/overview.md](docs/window-management/overview.md).
+Reload with `Super+R` or restart with `mango-termux --restart`. Default keybindings include `Super+R` (reload), `Super+M` (quit), `Alt+Q` (close), `Alt+Return` (terminal), `Alt+F` (fullscreen), and `Super+Tab` (Workspace Overview). The default Workspace Overview binding is `bind=SUPER,Tab,toggleworkspaceoverview,all`; see [docs/window-management/overview.md](docs/window-management/overview.md).
 
 Validate or migrate a config with:
 

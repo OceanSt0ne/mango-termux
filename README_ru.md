@@ -139,7 +139,7 @@ monitor_rule=name:X11-1,scale:1.5
 monitor_rule=name:X11-1,width:1920,height:1080,refresh:60,scale:1
 ```
 
-Перечитывайте через `Super+R` или перезапускайте `mango-termux --restart`. Горячие клавиши по умолчанию: `Super+R` (перечитать), `Super+M` (выйти), `Alt+Q` (закрыть), `Alt+Return` (терминал), `Alt+F` (полноэкранный режим). Workspace Overview можно назначить через `bind=SUPER,Tab,toggleworkspaceoverview,all`; см. [docs/window-management/overview.md](docs/window-management/overview.md).
+Перечитывайте через `Super+R` или перезапускайте `mango-termux --restart`. Горячие клавиши по умолчанию: `Super+R` (перечитать), `Super+M` (выйти), `Alt+Q` (закрыть), `Alt+Return` (терминал), `Alt+F` (полноэкранный режим) и `Super+Tab` (Workspace Overview). Биндинг Workspace Overview по умолчанию: `bind=SUPER,Tab,toggleworkspaceoverview,all`; см. [docs/window-management/overview.md](docs/window-management/overview.md).
 
 Проверьте или мигрируйте конфигурацию:
 
