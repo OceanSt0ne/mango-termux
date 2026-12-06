@@ -22,7 +22,8 @@
 #   MANGO_X11_INPUT_PREFS  Termux:X11 input preferences applied at startup
 #                          (default: "touchMode:1", empty skips)
 #   MANGO_GTK_NO_DMABUF    0 = let GTK4 probe dmabuf; default 1 appends
-#                          gl-no-dmabuf to GDK_DEBUG to avoid KGSL import errors
+#                          gl-no-dmabuf to GDK_DEBUG and dmabuf to GDK_DISABLE
+#                          to avoid KGSL import errors
 #   MANGO_RESTART          1 = stop a running mango before starting a new one
 set -euo pipefail
 
@@ -79,8 +80,13 @@ if [[ "${MANGO_GTK_NO_DMABUF:-1}" != "0" &&
     *,gl-no-dmabuf,*) ;;
     *) GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG,}gl-no-dmabuf" ;;
   esac
+  case ",${GDK_DISABLE:-}," in
+    *,dmabuf,*) ;;
+    *) GDK_DISABLE="${GDK_DISABLE:+$GDK_DISABLE,}dmabuf" ;;
+  esac
 fi
-export MOZ_ENABLE_WAYLAND GDK_BACKEND GDK_DEBUG QT_QPA_PLATFORM SDL_VIDEODRIVER
+export MOZ_ENABLE_WAYLAND GDK_BACKEND GDK_DEBUG GDK_DISABLE \
+  QT_QPA_PLATFORM SDL_VIDEODRIVER
 export ELECTRON_OZONE_PLATFORM_HINT XDG_CURRENT_DESKTOP XDG_SESSION_TYPE
 
 # Make sure the Termux prefix is searchable even when the caller inherited a
@@ -559,6 +565,7 @@ persist_session_env() {
       MOZ_ENABLE_WAYLAND \
       GDK_BACKEND \
       GDK_DEBUG \
+      GDK_DISABLE \
       QT_QPA_PLATFORM \
       SDL_VIDEODRIVER \
       ELECTRON_OZONE_PLATFORM_HINT; do

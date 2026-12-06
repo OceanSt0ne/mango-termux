@@ -152,10 +152,11 @@ exec "$NOCTALIA_LOADER" --library-path "$NOCTALIA_RPATH" \
 - `run-mango.sh` экспортирует `MANGO_NO_DMABUF=0` (boolean: `0/false/no/off` оставляет
   `zwp_linux_dmabuf_v1`, истинное значение отключает его) и `WLR_SHM_8BIT_ONLY=1` (ограничивает
   `wl_shm` форматами `ARGB8888`/`XRGB8888`, чтобы Mesa выбрала 8-битный конфиг вместо 10-битного).
-- `run-mango.sh` также добавляет `gl-no-dmabuf` в `GDK_DEBUG`, чтобы GTK4-приложения не шли по пути
-  импорта dmabuf в KGSL (`MESA: error: fd_bo_dmabuf ...`, `failed to import dmabuf`). Установите
-  `MANGO_GTK_NO_DMABUF=0`, чтобы вернуть обычное зондирование GTK. Ghostty 1.4 перезаписывает
-  `GDK_DEBUG` при старте, поэтому может один раз залогировать fallback перед переходом на CPU.
+- `run-mango.sh` также добавляет `gl-no-dmabuf` в `GDK_DEBUG` и `dmabuf` в `GDK_DISABLE`, чтобы
+  GTK4-приложения не шли по пути импорта dmabuf в KGSL (`MESA: error: fd_bo_dmabuf ...`, `failed to
+  import dmabuf`). Установите `MANGO_GTK_NO_DMABUF=0`, чтобы вернуть обычное зондирование GTK.
+  Ghostty 1.4 перезаписывает обе переменные при старте, поэтому может один раз залогировать
+  fallback перед переходом на CPU.
 
 Установщик проверяет системный загрузчик (`$PREFIX/glibc/lib/ld-linux-aarch64.so.1`) и копирует
 его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/` вместе со ссылками на базовые библиотеки
