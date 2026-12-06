@@ -1,5 +1,5 @@
 project('mango', ['c'],
-  version : '0.18.5',
+  version : '0.19.11',
 )
 
 subdir('protocols')
@@ -52,6 +52,7 @@ libscenefx_dep = dependency('scenefx-0.5',version: '>=0.5.0')
 pixman_dep = dependency('pixman-1')
 cjson_dep = dependency('libcjson')
 pangocairo_dep = dependency('pangocairo')
+glesv2_dep = dependency('glesv2')
 
 # version info
 git = find_program('git', required : false)
@@ -98,6 +99,10 @@ c_args = [
   '-DSYSCONFDIR="@0@"'.format(mango_sysconfdir),
 ]
 
+if libscenefx_dep.found()
+  c_args += '-DMANGO_SCENEFX'
+endif
+
 # add debug args only when debug option is enabled
 if get_option('asan')
   c_args += [
@@ -133,20 +138,21 @@ if termux_build
 endif
 
 mango_deps = [
-    libm,
-    libdrm,
-    xcb,
-    xlibs,
-    xcb_randr,
-    libscenefx_dep,
-    wayland_server_dep,
-    wlroots_dep,
-    xkbcommon_dep,
-    libwayland_client_dep,
-    pcre2_dep,
-    pixman_dep,
-    cjson_dep,
-    pangocairo_dep,
+  libm,
+  libdrm,
+  xcb,
+  xlibs,
+  xcb_randr,
+  libscenefx_dep,
+  wayland_server_dep,
+  wlroots_dep,
+  xkbcommon_dep,
+  libwayland_client_dep,
+  pcre2_dep,
+  pixman_dep,
+  cjson_dep,
+  pangocairo_dep,
+  glesv2_dep,
 ]
 if not termux_build
   mango_deps += libinput_dep

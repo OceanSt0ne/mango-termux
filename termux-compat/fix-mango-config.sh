@@ -1,16 +1,17 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Migrate mango 0.18 config key names in ~/.config/mango/*.conf.
+# Migrate old mango config key names in ~/.config/mango/*.conf.
 #
 # The old names are kept by older mango releases but are reported as unknown
-# keywords by 0.18.x.  The script only rewrites the active .conf files, makes a
-# timestamped backup, and then validates the result with `mango -p`.
+# keywords by current mango (0.19.x). The script only rewrites the active .conf
+# files, makes a timestamped backup, and then validates the result with
+# `mango -p`.
 set -euo pipefail
 
 usage() {
 	cat <<'EOF'
 Usage: fix-mango-config.sh [options] [CONFIG_DIR]
 
-Migrate old mango .conf key names to the current 0.18 names.
+Migrate old mango .conf key names to the current 0.19 names.
 
 Options:
   -n, --dry-run       show what would change, do not write files
@@ -103,7 +104,7 @@ declare -A rename=(
 
 # These options were removed; keep the old lines as comments instead of
 # silently deleting user values.
-obsolete=(ov_tab_mode ov_no_resize)
+obsolete=(ov_tab_mode ov_no_resize drag_tile_small dwindle_smart_resize)
 
 needs_update=0
 for file in "${files[@]}"; do

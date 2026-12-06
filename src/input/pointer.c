@@ -2,24 +2,25 @@
 #include "mango/animation/client.h"
 #include "mango/common/input-event-codes.h"
 #include "mango/common/log.h"
-#include "mango/common/scene_node.h"
 #include "mango/common/server.h"
 #include "mango/common/util.h"
 #include "mango/dispatch/bind.h"
 #include "mango/input/device.h"
 #include "mango/input/keyboard.h"
+#include "mango/input/seat.h"
 #include "mango/input/trackpad.h"
 #include "mango/ipc/ipc.h"
 #include "mango/layout/arrange.h"
-#include "mango/layout/dwindle.h"
 #include "mango/layout/layout.h"
-#include "mango/layout/scroll.h"
 #include "mango/manage/client.h"
+#include "mango/manage/drag_drop.h"
 #include "mango/manage/layer.h"
 #include "mango/manage/misc.h"
 #include "mango/manage/monitor.h"
 #include "mango/manage/tab.h"
+#include "mango/overview/overview.h"
 #include "mango/switcher/switcher.h"
+#include "mango/workspace_overview/workspace_overview.h"
 #include <math.h>
 #include <scenefx/types/wlr_scene.h>
 #include <wlr/backend.h>
@@ -47,6 +48,7 @@
 #include <wlr/xcursor.h>
 
 static struct LastCursor last_cursor;
+static bool wsov_direct_layer_pointer_pressed;
 
 /* Nested wlroots backends (X11/Wayland) and touchscreens only report absolute
  * positions. Remember the previous sample so relative-pointer clients receive
@@ -250,6 +252,32 @@ static bool pointer_recenter_host_cursor(double *target_x, double *target_y) {
 }
 #endif
 
+static bool pointer_wsov_direct_layer_at(double x, double y,
+										 struct wlr_surface **surface,
+										 double *sx, double *sy) {
+	LayerSurface *layer = NULL;
+	struct wlr_surface *hit_surface = NULL;
+	double hit_x = 0, hit_y = 0;
+
+	if (!workspace_overview_is_active())
+		return false;
+
+	node_at_point(x, y, &hit_surface, NULL, &layer, NULL, &hit_x, &hit_y);
+	if (!layer || !hit_surface ||
+		!workspace_overview_is_active_on(layer->mon) ||
+		layer->layer_surface->current.layer < ZWLR_LAYER_SHELL_V1_LAYER_TOP) {
+		return false;
+	}
+
+	if (surface)
+		*surface = hit_surface;
+	if (sx)
+		*sx = hit_x;
+	if (sy)
+		*sy = hit_y;
+	return true;
+}
+
 static double pointer_surface_scale(Client *c) {
 #ifdef XWAYLAND
 	if (c && client_is_x11(c) && config.xwayland_ignore_scale &&
@@ -399,8 +427,9 @@ pointer_follow_constraint_hint(struct wlr_pointer_constraint_v1 *constraint,
 	pointer_hint_x = lx;
 	pointer_hint_y = ly;
 	wlr_cursor_warp(server.cursor, NULL, lx, ly);
-	wlr_seat_pointer_warp(constraint->seat, constraint->current.cursor_hint.x,
-						  constraint->current.cursor_hint.y);
+	mango_seat_pointer_warp(constraint->seat,
+							constraint->current.cursor_hint.x,
+							constraint->current.cursor_hint.y);
 	pointer_reset_absolute_tracking();
 }
 
@@ -421,8 +450,9 @@ static bool pointer_node_enabled(struct wlr_scene_node *node) {
 }
 
 static bool pointer_client_visible(Client *c) {
-	return c && c->mon && !c->mon->isoverview && client_surface(c)->mapped &&
-		   VISIBLEON(c, c->mon);
+	return c && c->mon && !c->mon->isoverview &&
+		   !mango_overview_blocks_client_input_on(c->mon) &&
+		   client_surface(c)->mapped && VISIBLEON(c, c->mon);
 }
 
 static Client *confine_pointer_last = NULL;
@@ -431,18 +461,20 @@ static Client *confine_pointer_last = NULL;
 
 static Client *pointer_confine_rule_client(void) {
 	Client *c = NULL;
+	struct wlr_surface *keyboard_focus =
+		server.seat->keyboard_state.focused_surface;
 
-	if (server.seat->keyboard_state.focused_surface) {
-		toplevel_from_wlr_surface(server.seat->keyboard_state.focused_surface,
-								  &c, NULL);
+	if (keyboard_focus) {
+		toplevel_from_wlr_surface(keyboard_focus, &c, NULL);
 	}
-	if (!c && server.selected_monitor) {
+	if (!keyboard_focus && !c && server.selected_monitor) {
 		c = server.selected_monitor->sel;
 	}
 
 	if (!c || !c->confine_pointer || !client_surface(c)->mapped || !c->mon ||
-		c->mon->isoverview || c->isminimized || !VISIBLEON(c, c->mon) ||
-		!pointer_node_enabled(&c->scene->node)) {
+		c->mon->isoverview ||
+		mango_overview_blocks_client_input_on(c->mon) || c->isminimized ||
+		!VISIBLEON(c, c->mon) || !pointer_node_enabled(&c->scene->node)) {
 		return NULL;
 	}
 	return c;
@@ -466,6 +498,29 @@ void pointer_client_destroyed(Client *c) {
 	}
 }
 
+void pointer_client_replaced(Client *old, Client *new) {
+	if (!old || !new || old == new)
+		return;
+
+	if (server.grab_client == old)
+		server.grab_client = new;
+
+	if (server.drop_client == old) {
+		bool draw = old->enable_drop_area_draw;
+		old->enable_drop_area_draw = false;
+		new->enable_drop_area_draw = draw;
+		server.drop_client = new;
+	}
+
+	if (server.group_bar_drag_client == old)
+		server.group_bar_drag_client = new;
+
+	if (server.group_bar_hover && server.group_bar_hover == old->group_bar) {
+		mango_bar_decoration_set_close_hover(server.group_bar_hover, false);
+		server.group_bar_hover = NULL;
+	}
+}
+
 static bool pointer_constraint_surface_visible(
 	struct wlr_pointer_constraint_v1 *constraint) {
 	Client *c = NULL;
@@ -479,6 +534,59 @@ static bool pointer_constraint_surface_visible(
 		return pointer_node_enabled(&l->scene->node);
 	}
 	return false;
+}
+
+static bool pointer_surface_roots_match(struct wlr_surface *a,
+										struct wlr_surface *b) {
+	return a && b &&
+		   wlr_surface_get_root_surface(a) == wlr_surface_get_root_surface(b);
+}
+
+static bool pointer_layer_has_keyboard_focus(void) {
+	struct wlr_surface *focus = server.seat->keyboard_state.focused_surface;
+	LayerSurface *layer = NULL;
+	return focus &&
+		   toplevel_from_wlr_surface(focus, NULL, &layer) == LayerShell &&
+		   layer;
+}
+
+static bool pointer_constraint_activation_allowed(
+	struct wlr_pointer_constraint_v1 *constraint,
+	struct wlr_surface *pointer_surface) {
+	/*
+	 * A constraint belongs to the surface the pointer is actually on, not to
+	 * selected_monitor->sel. Toplevel locks also stop while a layer-shell
+	 * surface owns keyboard focus.
+	 */
+	if (!constraint ||
+		!pointer_surface_roots_match(constraint->surface, pointer_surface) ||
+		!pointer_constraint_surface_visible(constraint))
+		return false;
+
+	Client *c = NULL;
+	toplevel_from_wlr_surface(constraint->surface, &c, NULL);
+	return !(c && pointer_layer_has_keyboard_focus());
+}
+
+static void pointer_deactivate_active_constraint(void) {
+	if (!server.active_constraint)
+		return;
+	wlr_pointer_constraint_v1_send_deactivated(server.active_constraint);
+	server.active_constraint = NULL;
+	pointer_locked_applied = false;
+	pointer_hint_applied = false;
+	pointer_host_warp_pending = false;
+}
+
+static void pointer_sync_active_constraint_at(double x, double y) {
+	if (!server.active_constraint)
+		return;
+
+	/* Resolve the new target before a locked constraint can consume motion. */
+	struct wlr_surface *surface = NULL;
+	node_at_point(x, y, &surface, NULL, NULL, NULL, NULL, NULL);
+	if (!pointer_constraint_activation_allowed(server.active_constraint, surface))
+		pointer_deactivate_active_constraint();
 }
 
 static void
@@ -523,41 +631,18 @@ pointer_confine_client(struct wlr_pointer_constraint_v1 **constraint_out) {
 
 	if (constraint) {
 		toplevel_from_wlr_surface(constraint->surface, &c, NULL);
-		if (c && pointer_constraint_surface_visible(constraint)) {
+		if (pointer_constraint_activation_allowed(
+				constraint, server.seat->pointer_state.focused_surface)) {
 			*constraint_out = constraint;
 			return c;
 		}
 
+		pointer_deactivate_active_constraint();
 		*constraint_out = NULL;
 		return NULL;
 	}
 
 	*constraint_out = NULL;
-	Client *fc = NULL, *candidates[2] = {NULL, NULL};
-	struct wlr_surface *kbd_focus = server.seat->keyboard_state.focused_surface;
-	if (kbd_focus) {
-		toplevel_from_wlr_surface(kbd_focus, &fc, NULL);
-	}
-	candidates[0] = fc;
-	candidates[1] =
-		server.selected_monitor ? server.selected_monitor->sel : NULL;
-
-	for (int i = 0; i < 2; i++) {
-		Client *cc = candidates[i];
-		if (!cc || !pointer_client_visible(cc) ||
-			(i == 1 && cc == candidates[0])) {
-			continue;
-		}
-
-		constraint = wlr_pointer_constraints_v1_constraint_for_surface(
-			server.pointer_constraints, client_surface(cc), server.seat);
-		if (constraint) {
-			pointer_constrain_cursor(constraint);
-			*constraint_out = constraint;
-			return cc;
-		}
-	}
-
 	return NULL;
 }
 
@@ -584,7 +669,7 @@ void toggle_hotarea(int32_t x_root, int32_t y_root) {
 	}
 
 	// Computes different hot-area coordinates for each hot corner.
-	unsigned hx, hy;
+	int32_t hx, hy;
 
 	switch (config.hotarea_corner) {
 	case BOTTOM_RIGHT: // Bottom-right corner
@@ -664,6 +749,7 @@ handle_cursor_axis(struct wl_listener *listener, void *data) {
 	int32_t ji;
 	uint32_t adir;
 	double target_scroll_factor;
+	bool is_trackpad;
 	// IDLE_NOTIFY_ACTIVITY;
 	pointer_cursor_activity();
 	wlr_idle_notifier_v1_notify_activity(server.idle_notifier, server.seat);
@@ -672,50 +758,50 @@ handle_cursor_axis(struct wl_listener *listener, void *data) {
 		return;
 	}
 
+	is_trackpad = pointer_is_trackpad(event->pointer);
 	mods = keyboard_hard_modifiers();
+	if (CLEANMASK(mods) == 0 && workspace_overview_handle_axis(event)) {
+		return;
+	}
 
 	if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL)
 		adir = event->delta > 0 ? AxisDown : AxisUp;
 	else
 		adir = event->delta > 0 ? AxisRight : AxisLeft;
 
-	for (ji = 0; ji < config.axis_bindings_count; ji++) {
-		a = &config.axis_bindings[ji];
-		if ((a->iscommonmode ||
-			 (a->isdefaultmode && server.key_mode.isdefault) ||
-			 (strcmp(server.key_mode.mode, a->mode) == 0)) &&
-			CLEANMASK(mods) == CLEANMASK(a->mod) && // Same modifier set
-			(a->dir == ALLDIR || adir == a->dir) &&
-			a->func) { // Wheel direction matches and a handler exists
+	if (!is_trackpad) {
+		for (ji = 0; ji < config.axis_bindings_count; ji++) {
+			a = &config.axis_bindings[ji];
+			if ((a->iscommonmode ||
+				 (a->isdefaultmode && server.key_mode.isdefault) ||
+				 (strcmp(server.key_mode.mode, a->mode) == 0)) &&
+				CLEANMASK(mods) == CLEANMASK(a->mod) && // Same modifier set
+				(a->dir == ALLDIR || adir == a->dir) &&
+				a->func) { // Wheel direction matches and a handler exists
 
-			keyboard_cancel_pending_release_bind();
-
-			if (event->time_msec - server.axis_apply_time >
-					config.axis_bind_apply_timeout ||
-				server.axis_apply_dir * event->delta < 0) {
-				a->func(&a->arg);
-				server.axis_apply_time = event->time_msec;
-				server.axis_apply_dir = event->delta > 0 ? 1 : -1;
+				keyboard_cancel_pending_release_bind();
+				if (event->time_msec - server.axis_apply_time >
+						config.axis_bind_apply_timeout ||
+					server.axis_apply_dir * event->delta < 0) {
+					a->func(&a->arg);
+					server.axis_apply_time = event->time_msec;
+					server.axis_apply_dir = event->delta > 0 ? 1 : -1;
+				} else {
+					server.axis_apply_dir = event->delta > 0 ? 1 : -1;
+					server.axis_apply_time = event->time_msec;
+				}
 				return; // If matched, do not forward this scroll event to the
 						// client.
-			} else {
-				server.axis_apply_dir = event->delta > 0 ? 1 : -1;
-				server.axis_apply_time = event->time_msec;
-				return;
 			}
 		}
+	} else if (pointer_process_trackpad_axis(event)) {
+		return;
 	}
 
-	/* TODO: allow usage of scroll whell for mousebindings, it can be
-	 * implemented checking the event's orientation and the delta of the event
-	 */
-	/* Notify the client with pointer focus of the axis event. */
+	target_scroll_factor =
+		is_trackpad ? config.trackpad_scroll_factor : config.axis_scroll_factor;
 
-	target_scroll_factor = pointer_is_trackpad(event->pointer)
-							   ? config.trackpad_scroll_factor
-							   : config.axis_scroll_factor;
-
-	wlr_seat_pointer_notify_axis(
+	mango_seat_pointer_notify_axis(
 		server.seat, // Forwards the scroll event to the focused client (the
 					 // window).
 		event->time_msec, event->orientation,
@@ -731,8 +817,8 @@ handle_cursor_button(struct wl_listener *listener, void *data) {
 	ipc_notify_device_event(&event->pointer->base);
 
 	if (!pointer_process_button_press(event))
-		wlr_seat_pointer_notify_button(server.seat, event->time_msec,
-									   event->button, event->state);
+		mango_seat_pointer_notify_button(server.seat, event->time_msec,
+										 event->button, event->state);
 }
 
 void handle_last_cursor_surface_destroy(struct wl_listener *listener,
@@ -910,6 +996,15 @@ void handle_pointer_constraint_commit(struct wl_listener *listener,
 
 	pointer_constraint_sync_region(constraint);
 	toplevel_from_wlr_surface(constraint->surface, &c, NULL);
+	if (c && mango_overview_blocks_client_input_on(c->mon)) {
+		pointer_deactivate_constraints_for_monitor(c->mon);
+		return;
+	}
+	if (!pointer_constraint_activation_allowed(
+			constraint, server.seat->pointer_state.focused_surface)) {
+		pointer_deactivate_active_constraint();
+		return;
+	}
 	/* Nested X11/Wayland backends only deliver absolute positions. Following
 	 * the XWayland cursor hint here runs on every surface commit (GLFW calls
 	 * XWarpPointer each frame) and the warp is fed back as a huge relative
@@ -934,27 +1029,24 @@ void handle_new_pointer_constraint(struct wl_listener *listener, void *data) {
 	LISTEN(&constraint->surface->events.commit, &pointer_constraint->commit,
 		   handle_pointer_constraint_commit);
 
-	// layer surfaces are never selected_monitor->sel, so match pointer focus
-	// too (e.g. lan-mouse locks the pointer on a 1px layer surface)
 	bool pointer_match =
-		server.seat->pointer_state.focused_surface == constraint->surface;
-
-	Client *c = NULL, *cc = NULL, *sel = NULL;
-	if (server.seat->keyboard_state.focused_surface) {
-		toplevel_from_wlr_surface(server.seat->keyboard_state.focused_surface,
-								  &c, NULL);
-	}
-	sel = server.selected_monitor ? server.selected_monitor->sel : NULL;
-	toplevel_from_wlr_surface(constraint->surface, &cc, NULL);
-
-	bool activate = pointer_match || (cc && (cc == c || cc == sel));
-
-	if (activate) {
+		pointer_surface_roots_match(
+			constraint->surface, server.seat->pointer_state.focused_surface);
+	if (pointer_match &&
+		pointer_constraint_activation_allowed(
+			constraint, server.seat->pointer_state.focused_surface)) {
 		pointer_constrain_cursor(constraint);
 	}
 }
 
 void pointer_constrain_cursor(struct wlr_pointer_constraint_v1 *constraint) {
+	if (constraint &&
+		!pointer_constraint_activation_allowed(
+			constraint, server.seat->pointer_state.focused_surface)) {
+		if (server.active_constraint == constraint)
+			pointer_deactivate_active_constraint();
+		return;
+	}
 	if (server.active_constraint == constraint)
 		return;
 
@@ -991,6 +1083,24 @@ void pointer_constrain_cursor(struct wlr_pointer_constraint_v1 *constraint) {
 	}
 }
 
+void pointer_deactivate_constraints_for_monitor(Monitor *m) {
+	if (!m || !server.active_constraint)
+		return;
+
+	Client *c = NULL;
+	LayerSurface *layer = NULL;
+	toplevel_from_wlr_surface(server.active_constraint->surface, &c, &layer);
+	Monitor *constraint_mon = c ? c->mon : layer ? layer->mon : NULL;
+	if (constraint_mon != m)
+		return;
+
+	wlr_pointer_constraint_v1_send_deactivated(server.active_constraint);
+	server.active_constraint = NULL;
+	pointer_locked_applied = false;
+	pointer_hint_applied = false;
+	pointer_host_warp_pending = false;
+}
+
 void handle_cursor_frame(struct wl_listener *listener, void *data) {
 	/* This event is forwarded by the cursor when a pointer emits an frame
 	 * event. Frame events are sent after regular pointer events to group
@@ -998,7 +1108,7 @@ void handle_cursor_frame(struct wl_listener *listener, void *data) {
 	 * the same time, in which case a frame event won't be sent in between.
 	 */
 	/* Notify the client with pointer focus of the frame event. */
-	wlr_seat_pointer_notify_frame(server.seat);
+	mango_seat_pointer_notify_frame(server.seat);
 }
 
 void pointer_warp_to_constraint_hint(void) {
@@ -1009,9 +1119,10 @@ void pointer_warp_to_constraint_hint(void) {
 	if (pointer_constraint_hint_position(server.active_constraint, c, &lx,
 										 &ly)) {
 		wlr_cursor_warp(server.cursor, NULL, lx, ly);
-		wlr_seat_pointer_warp(server.active_constraint->seat,
-							  server.active_constraint->current.cursor_hint.x,
-							  server.active_constraint->current.cursor_hint.y);
+		mango_seat_pointer_warp(
+			server.active_constraint->seat,
+			server.active_constraint->current.cursor_hint.x,
+			server.active_constraint->current.cursor_hint.y);
 		pointer_reset_absolute_tracking();
 	}
 }
@@ -1201,7 +1312,7 @@ static void pointer_update_resize_cursor(Client *c,
 		/* Leaving the strip hands the cursor back to the client: drop the
 		 * pointer focus so pointer_focus() re-enters and the client sends
 		 * its own cursor again. No remembered client cursor is replayed. */
-		wlr_seat_pointer_clear_focus(server.seat);
+		mango_seat_pointer_clear_focus(server.seat);
 	}
 }
 
@@ -1248,16 +1359,6 @@ void pointer_resize_floating_window(Client *gc, double x, double y) {
 	server.grab_offset_y += cdy;
 }
 
-static void client_begin_drag_float(Client *c) {
-	c->drag_to_tile = true;
-	exit_scroller_stack(c);
-	client_set_floating(c, 1, false);
-	c->drag_tile_float_backup_geom = c->float_geom;
-	c->old_stack_inner_per = 0.0f;
-	c->old_master_inner_per = 0.0f;
-	set_size_per(c->mon, c, false);
-}
-
 bool pointer_begin_move_resize(Client *gc, uint32_t mode, double x, double y,
 							   uint32_t edge) {
 	if (server.cursor_mode != CurNormal && server.cursor_mode != CurPressed)
@@ -1270,24 +1371,12 @@ bool pointer_begin_move_resize(Client *gc, uint32_t mode, double x, double y,
 	}
 
 	server.grab_client = gc;
+	server.grab_button = 0;
 	server.grab_is_border_resize = edge != 0;
-
-	if (gc->isfloating == 0 && mode == CurMove)
-		client_begin_drag_float(gc);
-
-	if (gc->drag_to_tile && config.drag_tile_to_tile &&
-		config.drag_tile_small) {
-		gc->geom.x = (int32_t)round(x) - 150;
-		gc->geom.y = (int32_t)round(y) - 150;
-		gc->geom.width = 300;
-		gc->geom.height = 300;
-		resize(gc, gc->geom, (ResizeOpts){.interact = 1});
-	}
 
 	switch (server.cursor_mode = mode) {
 	case CurMove:
-		server.grab_offset_x = (int32_t)(x - gc->geom.x);
-		server.grab_offset_y = (int32_t)(y - gc->geom.y);
+		client_drag_begin(gc, x, y);
 		wlr_cursor_set_xcursor(server.cursor, server.cursor_manager, "grab");
 		break;
 	case CurResize:
@@ -1357,6 +1446,8 @@ void pointer_end_grab_client(bool follow_pointer) {
 
 	moved = server.cursor->x != server.grab_pointer_x ||
 			server.cursor->y != server.grab_pointer_y;
+	if (server.cursor_mode == CurMove)
+		client_drag_card_finish(gc);
 	/* A plain click on a resize border must not snap the window; every other
 	 * grab keeps snapping as before, even when the pointer never moved. */
 	border_resize = server.grab_is_border_resize;
@@ -1366,7 +1457,7 @@ void pointer_end_grab_client(bool follow_pointer) {
 	/* Clear the pointer focus, this way if the cursor is over a surface
 	 * we will send an enter event after which the client will provide
 	 * us a cursor surface */
-	wlr_seat_pointer_clear_focus(server.seat);
+	mango_seat_pointer_clear_focus(server.seat);
 	pointer_process_motion(0, NULL, 0, 0, 0, 0);
 	/* Drop the window off on its new monitor */
 	if (gc == server.selected_monitor->sel) {
@@ -1391,9 +1482,10 @@ void pointer_end_grab_client(bool follow_pointer) {
 										   : NULL;
 	server.selected_monitor->sel = gc;
 	server.grab_client = NULL;
+	server.grab_button = 0;
 	server.start_drag_window = false;
 	if (gc->drag_to_tile && config.drag_tile_to_tile) {
-		pointer_place_drag_tile(gc);
+		client_drag_place_tile(gc);
 		gc->float_geom = gc->drag_tile_float_backup_geom;
 	} else if (!border_resize || moved) {
 		apply_window_snap(gc);
@@ -1406,46 +1498,52 @@ void pointer_end_grab_client(bool follow_pointer) {
 	}
 }
 
-static Client *group_bar_target_at(double x, double y, Client *ignore) {
-	/* Borrow the transparency flag so the dragged window cannot swallow the
-	 * hit test aimed at the bar underneath it. */
-	bool scene_hit = false, bar_hit = false;
-
-	if (ignore) {
-		scene_hit = mango_scene_node_get_ignore_hit(&ignore->scene->node);
-		mango_scene_node_set_ignore_hit(&ignore->scene->node, true);
-		if (ignore->group_bar) {
-			bar_hit = mango_scene_node_get_ignore_hit(
-				&ignore->group_bar->scene->node);
-			mango_scene_node_set_ignore_hit(&ignore->group_bar->scene->node,
-											true);
-		}
-	}
-
-	MangoBarDecoration *bar = NULL;
-	node_at_point(x, y, NULL, NULL, NULL, &bar, NULL, NULL);
-
-	if (ignore) {
-		mango_scene_node_set_ignore_hit(&ignore->scene->node, scene_hit);
-		if (ignore->group_bar)
-			mango_scene_node_set_ignore_hit(&ignore->group_bar->scene->node,
-											bar_hit);
-	}
-
-	Client *owner = (bar && bar->node_data) ? (Client *)bar->node_data : NULL;
-	Client *target = client_group_active(owner);
-	return target != ignore ? target : NULL;
-}
-
 static void pointer_process_motion_flags(uint32_t time,
 										 struct wlr_input_device *device,
 										 double dx, double dy,
 										 double dx_unaccel, double dy_unaccel,
 										 bool absolute, double rel_dx,
 										 double rel_dy, bool rel_valid) {
+	Monitor *pointer_mon = monitor_at_point(server.cursor->x, server.cursor->y);
+	bool move_grab_active = server.cursor_mode == CurMove && server.grab_client;
+	bool wsov_active =
+		!move_grab_active && (workspace_overview_pointer_is_pressed() ||
+							  workspace_overview_is_active_on(pointer_mon));
+	if (wsov_active) {
+		if (time) {
+			/* Absolute-only devices must not be reported as relative motion:
+			 * the delta is derived from compositor-warped cursor coordinates. */
+			if (!absolute) {
+				mango_relative_pointer_send_relative_motion(
+					server.relative_pointer_manager, server.seat,
+					(uint64_t)time * 1000, dx, dy, dx_unaccel, dy_unaccel);
+			}
+			wlr_cursor_move(server.cursor, device, dx, dy);
+			pointer_cursor_activity();
+			wlr_idle_notifier_v1_notify_activity(server.idle_notifier,
+												 server.seat);
+			set_selected_monitor(
+				monitor_at_point(server.cursor->x, server.cursor->y));
+			struct wlr_surface *surface = NULL;
+			double sx = 0, sy = 0;
+			if (pointer_wsov_direct_layer_at(server.cursor->x, server.cursor->y,
+											 &surface, &sx, &sy)) {
+				pointer_focus(NULL, surface, sx, sy, time);
+				if (workspace_overview_pointer_is_pressed()) {
+					workspace_overview_handle_motion(server.cursor->x,
+													 server.cursor->y);
+				}
+			} else {
+				pointer_focus(NULL, NULL, 0, 0, time);
+				workspace_overview_handle_motion(server.cursor->x,
+												 server.cursor->y);
+			}
+		}
+		return;
+	}
+
 	double sx = 0, sy = 0, sx_confined, sy_confined;
 	Client *c = NULL, *w = NULL;
-	Client *closet_drop_client = NULL;
 	LayerSurface *l = NULL;
 	MangoBarDecoration *bar = NULL;
 	struct wlr_surface *surface = NULL;
@@ -1453,10 +1551,11 @@ static void pointer_process_motion_flags(uint32_t time,
 
 	/* time is 0 in internal calls meant to restore pointer focus. */
 	if (time) {
+		pointer_sync_active_constraint_at(server.cursor->x, server.cursor->y);
 		/* Absolute-only devices must not be reported as relative motion: the
 		 * delta is derived from compositor-warped cursor coordinates. */
 		if (!absolute) {
-			wlr_relative_pointer_manager_v1_send_relative_motion(
+			mango_relative_pointer_send_relative_motion(
 				server.relative_pointer_manager, server.seat,
 				(uint64_t)time * 1000, dx, dy, dx_unaccel, dy_unaccel);
 		}
@@ -1473,7 +1572,7 @@ static void pointer_process_motion_flags(uint32_t time,
 					 server.seat->pointer_state.focused_surface)) {
 				if (pointer_locked_constraint_applies(cc, active)) {
 					if (absolute && rel_valid) {
-						wlr_relative_pointer_manager_v1_send_relative_motion(
+						mango_relative_pointer_send_relative_motion(
 							server.relative_pointer_manager, server.seat,
 							(uint64_t)time * 1000, rel_dx, rel_dy, rel_dx,
 							rel_dy);
@@ -1537,19 +1636,22 @@ static void pointer_process_motion_flags(uint32_t time,
 		pointer_cursor_activity();
 		wlr_idle_notifier_v1_notify_activity(server.idle_notifier, server.seat);
 
-		/* Update selected_monitor (even while dragging a window) */
-		if (config.sloppyfocus) {
-			Monitor *oldmon = server.selected_monitor;
-			set_selected_monitor(
-				monitor_at_point(server.cursor->x, server.cursor->y));
-			if (oldmon != server.selected_monitor)
-				printstatus(IPC_WATCH_MONITOR | IPC_WATCH_ALL_MONITORS);
-		}
+		Monitor *oldmon = server.selected_monitor;
+		set_selected_monitor(
+			monitor_at_point(server.cursor->x, server.cursor->y));
+		if (oldmon != server.selected_monitor)
+			printstatus(IPC_WATCH_MONITOR | IPC_WATCH_ALL_MONITORS);
 	}
 
 	/* Find the client under the pointer and send the event along. */
 	node_at_point(server.cursor->x, server.cursor->y, &surface, &c, NULL, &bar,
 				  &sx, &sy);
+	Monitor *drop_monitor =
+		monitor_at_point(server.cursor->x, server.cursor->y);
+	bool wsov_drop_target =
+		move_grab_active && workspace_overview_is_active_on(drop_monitor);
+	if (wsov_drop_target)
+		pointer_focus(NULL, NULL, 0, 0, time);
 
 	/* While a grab owns the pointer the bar under it is not really hovered. */
 	if (server.cursor_mode != CurMove && server.cursor_mode != CurResize) {
@@ -1596,8 +1698,9 @@ static void pointer_process_motion_flags(uint32_t time,
 				if (client_is_group_member(dc))
 					client_group_leave(dc);
 				client_focus(dc, 1);
-				pointer_begin_move_resize(dc, CurMove, server.cursor->x,
-										  server.cursor->y, 0);
+				if (pointer_begin_move_resize(dc, CurMove, server.cursor->x,
+											  server.cursor->y, 0))
+					server.grab_button = BTN_LEFT;
 			}
 		}
 	}
@@ -1606,42 +1709,8 @@ static void pointer_process_motion_flags(uint32_t time,
 
 	/* If we are currently grabbing the mouse, handle and return */
 	if (server.cursor_mode == CurMove) {
-		/* Move the grabbed client to the new position. */
-		server.grab_client->iscustomsize = 1;
-		server.grab_client->float_geom = (struct wlr_box){
-			.x = (int32_t)round(server.cursor->x) - server.grab_offset_x,
-			.y = (int32_t)round(server.cursor->y) - server.grab_offset_y,
-			.width = server.grab_client->geom.width,
-			.height = server.grab_client->geom.height};
-		Client *target = NULL;
-		if (server.grab_client->drag_to_tile)
-			target = group_bar_target_at(server.cursor->x, server.cursor->y,
-										 server.grab_client);
-		server.drop_to_group = target != NULL;
-		if (config.drag_tile_to_tile && server.grab_client->drag_to_tile)
-			closet_drop_client =
-				target ? target : find_closest_tiled_client(server.grab_client);
-		else
-			closet_drop_client = target;
-
-		if (closet_drop_client && server.drop_client &&
-			closet_drop_client != server.drop_client) {
-			server.drop_client->enable_drop_area_draw = false;
-			client_set_drop_area(server.drop_client);
-			server.drop_client = closet_drop_client;
-			server.drop_client->enable_drop_area_draw = true;
-			client_set_drop_area(server.drop_client);
-		} else if (closet_drop_client) {
-			server.drop_client = closet_drop_client;
-			server.drop_client->enable_drop_area_draw = true;
-			client_set_drop_area(server.drop_client);
-		} else if (server.drop_client) {
-			server.drop_client->enable_drop_area_draw = false;
-			client_set_drop_area(server.drop_client);
-			server.drop_client = NULL;
-		}
-		resize(server.grab_client, server.grab_client->float_geom,
-			   (ResizeOpts){.interact = 1});
+		client_drag_motion(server.grab_client, server.cursor->x,
+						   server.cursor->y, wsov_drop_target);
 		return;
 	} else if (server.cursor_mode == CurResize) {
 		if (server.grab_client->isfloating) {
@@ -1697,7 +1766,7 @@ static void pointer_process_motion_flags(uint32_t time,
 
 	/* Internal focus rebases need an explicit frame for clients to process. */
 	if (!time) {
-		wlr_seat_pointer_notify_frame(server.seat);
+		mango_seat_pointer_notify_frame(server.seat);
 	}
 }
 
@@ -1753,24 +1822,18 @@ void pointer_focus(Client *c, struct wlr_surface *surface, double sx, double sy,
 		c && time && c->scene && c->scene->node.enabled &&
 		(!c->mon || !is_overcircle_mode(c->mon)) && !c->animation.tagining &&
 		(surface != server.seat->pointer_state.focused_surface ||
-		 (server.selected_monitor && server.selected_monitor->isoverview &&
+		 (server.selected_monitor && server.selected_monitor->sel &&
 		  server.selected_monitor->sel != c)) &&
 		!client_is_unmanaged(c) && VISIBLEON(c, c->mon))
 		client_focus(c, 0);
 
-	/* Pointer-driven layer constraints: deactivate as soon as the pointer
-	 * leaves their surface. Toplevel constraints are managed by focusclient
-	 * (keyboard focus driven), so they are left untouched here. */
 	if (server.active_constraint &&
-		surface != server.seat->pointer_state.focused_surface &&
-		toplevel_from_wlr_surface(server.active_constraint->surface, NULL,
-								  NULL) == LayerShell) {
-		pointer_constrain_cursor(NULL);
-	}
+		!pointer_constraint_activation_allowed(server.active_constraint, surface))
+		pointer_deactivate_active_constraint();
 
 	/* If surface is NULL, clear pointer focus */
 	if (!surface) {
-		wlr_seat_pointer_notify_clear_focus(server.seat);
+		mango_seat_pointer_notify_clear_focus(server.seat);
 		return;
 	}
 
@@ -1794,7 +1857,7 @@ void pointer_focus(Client *c, struct wlr_surface *surface, double sx, double sy,
 		// avoid game window force grab pointer in overview mode
 		struct wlr_surface *old_focus =
 			server.seat->pointer_state.focused_surface;
-		wlr_seat_pointer_notify_enter(server.seat, surface, sx, sy);
+		mango_seat_pointer_notify_enter(server.seat, surface, sx, sy);
 
 		if (surface != old_focus) {
 			struct wlr_pointer_constraint_v1 *constraint;
@@ -1808,7 +1871,7 @@ void pointer_focus(Client *c, struct wlr_surface *surface, double sx, double sy,
 		}
 	}
 
-	wlr_seat_pointer_notify_motion(server.seat, time, sx, sy);
+	mango_seat_pointer_notify_motion(server.seat, time, sx, sy);
 }
 
 void handle_request_start_drag(struct wl_listener *listener, void *data) {
@@ -1926,102 +1989,16 @@ void handle_new_virtual_pointer(struct wl_listener *listener, void *data) {
 
 	pointer_cursor_activity();
 }
-Client *find_closest_tiled_client(Client *c) {
-	Client *tc, *closest = NULL;
-	long min_dist = LONG_MAX;
-	Monitor *cursor_mon = monitor_at_point(server.cursor->x, server.cursor->y);
-
-	wl_list_for_each(tc, &server.clients, link) {
-		if (tc == c || !ISTILED(tc) || !VISIBLEON(tc, cursor_mon))
-			continue;
-
-		if (server.cursor->x >= tc->geom.x &&
-			server.cursor->x < tc->geom.x + tc->geom.width &&
-			server.cursor->y >= tc->geom.y &&
-			server.cursor->y < tc->geom.y + tc->geom.height) {
-			return tc;
-		}
-
-		int32_t dx =
-			tc->geom.x + (int32_t)(tc->geom.width / 2) - server.cursor->x;
-		int32_t dy =
-			tc->geom.y + (int32_t)(tc->geom.height / 2) - server.cursor->y;
-		long dist = (long)dx * dx + (long)dy * dy;
-
-		if (dist < min_dist) {
-			min_dist = dist;
-			closest = tc;
-		}
-	}
-
-	return closest;
-}
-
-void pointer_place_drag_tile(Client *c) {
-	Client *closest = find_closest_tiled_client(c);
-
-	if (closest && closest->mon) {
-		const Layout *layout =
-			closest->mon->pertag->ltidxs[get_client_tag_idx(closest)];
-
-		if (closest->drop_direction == UNDIR) {
-			client_set_floating(c, 0, false);
-			wl_list_safe_reinsert_prev(&closest->link, &c->link);
-			arrange(closest->mon, false, false);
-			return;
-		}
-
-		if (layout->id == SCROLLER) {
-			scroller_drop_tile(c, closest, 0);
-			return;
-		}
-		if (layout->id == VERTICAL_SCROLLER) {
-			scroller_drop_tile(c, closest, 1);
-			return;
-		}
-		if (layout->id == DWINDLE) {
-			uint32_t tag = get_client_tag_idx(c);
-			bool insert_before = (closest->drop_direction == LEFT ||
-								  closest->drop_direction == UP);
-			bool split_h = (closest->drop_direction == LEFT ||
-							closest->drop_direction == RIGHT);
-			dwindle_insert(&c->mon->pertag->dwindle_root[tag], c, closest,
-						   config.dwindle_split_ratio, insert_before, split_h,
-						   !config.dwindle_drop_simple_split);
-			client_set_floating(c, 0, false);
-			return;
-		}
-
-		if (layout->id == RIGHT_TILE) {
-			if (closest->drop_direction == LEFT) {
-				wl_list_safe_reinsert_next(&closest->link, &c->link);
-			} else if (closest->drop_direction == RIGHT) {
-				wl_list_safe_reinsert_prev(&closest->link, &c->link);
-			} else if (closest->drop_direction == UP) {
-				wl_list_safe_reinsert_prev(&closest->link, &c->link);
-			} else {
-				wl_list_safe_reinsert_next(&closest->link, &c->link);
-			}
-			client_set_floating(c, 0, false);
-			return;
-		}
-
-		if (closest->drop_direction == LEFT || closest->drop_direction == UP) {
-			wl_list_safe_reinsert_prev(&closest->link, &c->link);
-		} else {
-			wl_list_safe_reinsert_next(&closest->link, &c->link);
-		}
-	}
-
-	client_set_floating(c, 0, false);
-}
-
 bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 	uint32_t mods;
 	Client *c = NULL;
 	LayerSurface *l = NULL;
 	MangoBarDecoration *bar = NULL;
 	struct wlr_surface *surface;
+	struct wlr_surface *wsov_layer_surface = NULL;
+	double wsov_layer_sx = 0, wsov_layer_sy = 0;
+	bool wsov_layer_hit;
+	bool route_to_wsov_layer;
 	int32_t ji;
 	const MouseBinding *m;
 	struct wlr_surface *old_pointer_focus_surface =
@@ -2039,10 +2016,31 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 	}
 
 	keyboard_cancel_pending_release_bind();
+	Monitor *pointer_mon = monitor_at_point(server.cursor->x, server.cursor->y);
+	bool wsov_active = workspace_overview_pointer_is_pressed() ||
+					   workspace_overview_is_active_on(pointer_mon);
 
 	switch (event->state) {
 	case WL_POINTER_BUTTON_STATE_PRESSED:
+		/* An interactive move/resize owns the pointer until its initiating
+		 * button is released. Do not let another button replace CurMove/
+		 * CurResize with CurPressed. */
+		if (server.cursor_mode == CurMove ||
+			server.cursor_mode == CurResize)
+			return true;
 		server.cursor_mode = CurPressed;
+		wsov_layer_hit = pointer_wsov_direct_layer_at(
+			server.cursor->x, server.cursor->y, &wsov_layer_surface,
+			&wsov_layer_sx, &wsov_layer_sy);
+		wsov_direct_layer_pointer_pressed = wsov_layer_hit;
+		if (!server.session_locked && wsov_active && !wsov_layer_hit) {
+			pointer_focus(NULL, NULL, 0, 0, 0);
+			return workspace_overview_handle_button(event);
+		}
+		if (wsov_layer_hit)
+			pointer_focus(NULL, wsov_layer_surface, wsov_layer_sx,
+						  wsov_layer_sy, 0);
+
 		set_selected_monitor(
 			monitor_at_point(server.cursor->x, server.cursor->y));
 		if (server.session_locked)
@@ -2058,7 +2056,7 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 				switcher_commit_client(switcher_c);
 			else
 				pending_kill_client(switcher_c);
-			wlr_seat_pointer_notify_clear_focus(server.seat);
+			mango_seat_pointer_notify_clear_focus(server.seat);
 			return true;
 		}
 
@@ -2066,20 +2064,27 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 					  &bar, NULL, NULL);
 		if (toplevel_from_wlr_surface(surface, &c, &l) >= 0) {
 			if (c && c->scene && c->scene->node.enabled &&
-				VISIBLEON(c, c->mon) &&
+				c->mon && !c->mon->isoverview && VISIBLEON(c, c->mon) &&
 				(!client_is_unmanaged(c) || client_wants_focus(c)))
 				client_focus(c, 1);
 
 			if (surface != old_pointer_focus_surface) {
-				wlr_seat_pointer_notify_clear_focus(server.seat);
+				mango_seat_pointer_notify_clear_focus(server.seat);
 				pointer_process_motion(0, NULL, 0, 0, 0, 0);
 			}
 
 			// Focuses the layer that requests interactive focus, but must not
 			// steal focus from an exclusive-focus layer.
+			// Skip it when the layer surface already has keyboard focus:
+			// layer_focus() clears the keyboard focus first, so the client
+			// would get wl_keyboard.leave + enter for the same surface on
+			// every click. GTK3 treats that leave as a lost grab and closes
+			// its popovers (a popover over a popover never gets the click).
 			if (l && !server.exclusive_focus &&
 				l->layer_surface->current.keyboard_interactive ==
-					ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND) {
+					ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND &&
+				server.seat->keyboard_state.focused_surface !=
+					l->layer_surface->surface) {
 				layer_focus(l);
 			}
 		}
@@ -2141,6 +2146,9 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 				CLEANMASK(mods) == CLEANMASK(m->mod) &&
 				event->button == m->button && m->func) {
 				m->func(&m->arg);
+				if (server.cursor_mode == CurMove ||
+					server.cursor_mode == CurResize)
+					server.grab_button = event->button;
 				return true;
 			}
 		}
@@ -2157,34 +2165,39 @@ bool pointer_process_button_press(struct wlr_pointer_button_event *event) {
 												  server.cursor->y);
 			if (edge &&
 				pointer_begin_move_resize(c, CurResize, server.cursor->x,
-										  server.cursor->y, edge))
+										  server.cursor->y, edge)) {
+				server.grab_button = event->button;
 				return true;
+			}
 		}
 		break;
 	case WL_POINTER_BUTTON_STATE_RELEASED:
+		if ((server.cursor_mode == CurMove ||
+			 server.cursor_mode == CurResize) &&
+			server.grab_button && event->button != server.grab_button)
+			return true;
+		route_to_wsov_layer = wsov_direct_layer_pointer_pressed;
+		wsov_direct_layer_pointer_pressed = false;
+		if (server.cursor_mode == CurMove && server.grab_client &&
+			workspace_overview_handle_normal_drag_release(
+				server.grab_client, server.cursor->x, server.cursor->y))
+			return true;
+		if (server.cursor_mode == CurMove && server.grab_client &&
+			workspace_overview_is_active_on(
+				monitor_at_point(server.cursor->x, server.cursor->y))) {
+			pointer_end_grab_client(true);
+			return true;
+		}
+		if (!server.session_locked && wsov_active && !route_to_wsov_layer)
+			return workspace_overview_handle_button(event);
+
 		server.group_bar_drag_pending = false;
 		server.drop_to_group = false;
 		server.group_bar_drag_client = NULL;
 		if (server.cursor_mode == CurMove && server.grab_client &&
-			server.grab_client->drag_to_tile) {
-			Client *jc = server.grab_client;
-			Client *target =
-				group_bar_target_at(server.cursor->x, server.cursor->y, jc);
-			if (target) {
-				server.grab_client = NULL;
-				server.cursor_mode = CurNormal;
-				server.start_drag_window = false;
-				jc->drag_to_tile = false;
-				if (server.drop_client) {
-					server.drop_client->enable_drop_area_draw = false;
-					client_set_drop_area(server.drop_client);
-					server.drop_client = NULL;
-				}
-				client_group_join(jc, target);
-				wlr_seat_pointer_clear_focus(server.seat);
-				return true;
-			}
-		}
+			client_drag_finish_on_group(server.grab_client, server.cursor->x,
+										server.cursor->y))
+			return true;
 		/* If you released any buttons, we exit interactive move/resize mode. */
 		if (!server.session_locked && server.cursor_mode != CurNormal &&
 			server.cursor_mode != CurPressed) {

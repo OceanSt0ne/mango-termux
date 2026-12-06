@@ -2,7 +2,7 @@
 
 # Mango Wayland Compositor for Termux
 
-> Native Termux/Android port of [mango](https://github.com/mangowm/mango) 0.18.5, running inside Termux:X11 without PRoot. Qualcomm Adreno only.
+> Native Termux/Android port of [mango](https://github.com/mangowm/mango) 0.19.11, running inside Termux:X11 without PRoot. Qualcomm Adreno only.
 > The session uses a private KGSL Mesa stack (Turnip + Zink on Adreno); back up your data before installing.
 
 ## Table of Contents
@@ -16,6 +16,7 @@
 - [7. Troubleshooting](#7-troubleshooting)
 - [8. Showcase](#8-showcase)
 - [9. Documentation](#9-documentation)
+- [10. Contributors](#10-contributors)
 
 ## 1. Overview
 
@@ -29,6 +30,11 @@ Architecture:
 - Session clients use the private Freedreno/KGSL Mesa stack.
 - Alternative paths are Android EGL/AHardwareBuffer (`ahb`) and software rendering (`pixman`).
 - Nested Xwayland is provided for X11 applications.
+
+The port tracks upstream MangoWM 0.19.11. New upstream features are included,
+notably the **Workspace Overview** (`toggleworkspaceoverview`), which renders
+each tag as an offscreen workspace preview and lets you drag windows between
+workspaces.
 
 Limitations:
 
@@ -123,7 +129,16 @@ Mango searches for a config in this order:
 
 `config.conf` is the installed default on Termux. Modular configs are supported with `source=./file.conf` (for example `source=./mics.conf` for Noctalia autostart).
 
-Reload with `Super+R` or restart with `mango-termux --restart`. Default keybindings include `Super+R` (reload), `Super+M` (quit), `Alt+Q` (close), `Alt+Return` (terminal), and `Alt+F` (fullscreen).
+The Termux:X11 output is sized automatically from the host root window, so a
+`monitor_rule` is not required. Use `monitor_rule` only when you want to
+override an output setting, for example its scale or refresh rate:
+
+```ini
+monitor_rule=name:X11-1,scale:1.5
+monitor_rule=name:X11-1,width:1920,height:1080,refresh:60,scale:1
+```
+
+Reload with `Super+R` or restart with `mango-termux --restart`. Default keybindings include `Super+R` (reload), `Super+M` (quit), `Alt+Q` (close), `Alt+Return` (terminal), and `Alt+F` (fullscreen). Workspace Overview can be bound with `bind=SUPER,Tab,toggleworkspaceoverview,all`; see [docs/window-management/overview.md](docs/window-management/overview.md).
 
 Validate or migrate a config with:
 
@@ -167,3 +182,15 @@ Demonstration videos of MangoWM running on Termux (Adreno GPU, Turnip + Zink har
 - [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) — the fork required by Noctalia; MangoWM alone works on stock Termux `wlroots`.
 - Upstream project: [mangowm/mango](https://github.com/mangowm/mango)
 - License: see [LICENSE](LICENSE).
+
+## 10. Contributors
+
+Thanks to everyone who helped make the Termux port work:
+
+- **[@OceanSt0ne](https://github.com/OceanSt0ne)** — Termux port, packaging,
+  KGSL/Turnip + Zink rendering, Noctalia integration, and maintenance.
+- **[@GeneralKaos666](https://github.com/GeneralKaos666)** — Noctalia Termux
+  install repairs, X11 output sizing, and the XWayland floating/fullscreen
+  fixes.
+
+See the repository history for the complete list of contributions.
