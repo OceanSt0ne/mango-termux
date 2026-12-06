@@ -189,7 +189,7 @@ overlay_color = 0x14a57cff
 "SUPER+m" = "quit"
 "ALT+q" = "killclient,"
 
-# workspace overview
+# workspace overview (all, occupied, scroll_all, scroll_occupied)
 "SUPER+Tab" = "toggleworkspaceoverview,all"
 "ALT+Tab" = "overcircle,next"
 
