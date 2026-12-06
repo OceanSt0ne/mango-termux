@@ -287,10 +287,16 @@ if [[ -d $prefix/share/X11/xkb ]]; then
   export XKB_CONFIG_ROOT
 fi
 : "${XKB_DEFAULT_LAYOUT:=us,ru}"
-: "${XKB_DEFAULT_OPTIONS:=grp:win_space_toggle}"
+: "${XKB_DEFAULT_OPTIONS:=grp:alt_shift_toggle,grp:win_space_toggle}"
 : "${XKB_DEFAULT_RULES:=evdev}"
 : "${XKB_DEFAULT_MODEL:=pc105}"
 export XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
+
+# Ensure UTF-8 locale so Cyrillic characters are represented correctly in
+# clients and the compositor.
+: "${LANG:=C.UTF-8}"
+: "${LC_ALL:=C.UTF-8}"
+export LANG LC_ALL
 
 # Detect the Adreno model once and export it to the session. Adreno 610-class
 # parts need lighter effects and TU_DEBUG=noconform (without sysmem).
@@ -570,6 +576,7 @@ persist_session_env() {
       XWAYLAND_NO_GLAMOR \
       LIBGL_DRI3_DISABLE \
       LANG \
+      LC_ALL \
       LC_CTYPE; do
       if [[ -n "${!var:-}" ]]; then
         printf 'export %s=%q\n' "$var" "${!var}"
