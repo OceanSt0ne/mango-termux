@@ -37,7 +37,7 @@ Noctalia полностью опциональна. MangoWM устанавлив
 - Рабочая сессия Termux и MangoWM в Termux:X11 со стеком Adreno Mesa из этого проекта. `proot-distro` и сеть нужны только для bootstrap rootfs и обновления пакетов.
 - Кастомный форк [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) (wlroots 0.20.2). Он увеличивает swapchain X11 (`WLR_SWAPCHAIN_CAP` 4 → 8), немедленно освобождает буферы при отсутствии DRI3, ограничивает `wl_shm` 8-битными форматами и расширяет диапазон дисплеев Xwayland. Стокового `wlroots` из Termux достаточно для одного MangoWM, но Noctalia без этих патчей может терять или истощать буферы вывода. Откат: `apt install --reinstall wlroots`.
 - Патченный Mesa `libEGL` из `termux-compat/install-egl-kopper.sh` (бинарник `termux-compat/prebuilt/libEGL_mesa_kopper.prebuilt`, исходный патч `termux-compat/patches/mesa-wayland-kopper-zink.patch`). Установщик запускает помощник автоматически; он ставит библиотеку в rootfs Arch и сохраняет оригинал в `$ROOTFS/root/libEGL_mesa.so.0.0.0.orig`.
-- `MESA_VK_WSI_DEBUG=sw` в `$PREFIX/libexec/mango-termux/runtime.env`, а также `MANGO_NO_DMABUF=0` и `WLR_SHM_8BIT_ONLY=1`, которые экспортирует `run-mango.sh` (см. раздел 5.1).
+- `MESA_VK_WSI_DEBUG=sw` в `$PREFIX/libexec/mango-termux/runtime.env`, а также `MANGO_NO_DMABUF=0`, `WLR_SHM_8BIT_ONLY=1` и `GDK_DEBUG=gl-no-dmabuf`, которые экспортирует `run-mango.sh` (см. раздел 5.1).
 - Пригодный rootfs с файлами `usr/bin/noctalia`, `lib/ld-linux-aarch64.so.1`, `usr/lib/libstdc++.so.6` и `usr/share/noctalia/assets`; все четыре обязательны.
 - Загрузчик glibc Termux по пути `$PREFIX/glibc/lib/ld-linux-aarch64.so.1`, который предоставляет пакет `glibc-runner` (`apt install glibc-repo && apt update && apt install glibc-runner`). Установщик сначала проверяет системный загрузчик, а затем копирует его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/`; отсутствие приватной копии ошибкой не считается. Если системного загрузчика нет, установщик завершается с `Termux glibc loader missing ...`; `--check` сообщает `FAIL: Termux loader missing`. `patchelf` необязателен: прямому режиму не нужен патченный бинарник.
 - Termux `mesa` (аппаратный Zink) и Vulkan ICD `mesa-vulkan-icd-freedreno`/`mesa-vulkan-icd-swrast`, а также `vulkan-tools`. Установщик выполняет `apt update`, при необходимости ставит `x11-repo`/`tur-repo`, затем ставит пакеты HWA; `NOCTALIA_SKIP_DEPS=1` отключает автоустановку. `mesa-zink` по умолчанию не ставится на текущем Termux: он конфликтует с `mesa` и указывает `zink_dri.so` на `kms_swrast` (программный рендер). Принудительно включить его можно через `NOCTALIA_USE_MESA_ZINK=1` только на старых сборках Termux, где он не заменяет `mesa`.
@@ -152,6 +152,10 @@ exec "$NOCTALIA_LOADER" --library-path "$NOCTALIA_RPATH" \
 - `run-mango.sh` экспортирует `MANGO_NO_DMABUF=0` (boolean: `0/false/no/off` оставляет
   `zwp_linux_dmabuf_v1`, истинное значение отключает его) и `WLR_SHM_8BIT_ONLY=1` (ограничивает
   `wl_shm` форматами `ARGB8888`/`XRGB8888`, чтобы Mesa выбрала 8-битный конфиг вместо 10-битного).
+- `run-mango.sh` также добавляет `gl-no-dmabuf` в `GDK_DEBUG`, чтобы GTK4-приложения не шли по пути
+  импорта dmabuf в KGSL (`MESA: error: fd_bo_dmabuf ...`, `failed to import dmabuf`). Установите
+  `MANGO_GTK_NO_DMABUF=0`, чтобы вернуть обычное зондирование GTK. Ghostty 1.4 перезаписывает
+  `GDK_DEBUG` при старте, поэтому может один раз залогировать fallback перед переходом на CPU.
 
 Установщик проверяет системный загрузчик (`$PREFIX/glibc/lib/ld-linux-aarch64.so.1`) и копирует
 его в `$PREFIX/libexec/mango-termux/termux-glibc-libs/` вместе со ссылками на базовые библиотеки
