@@ -209,7 +209,7 @@ The repository provides a Flake with a NixOS module.
    };
    ```
 
-   **Option B — Display manager autologin:** Autologin via an existing display manager (e.g. SDDM, GDM). [`addLoginEntry`](/docs/nix-options#addloginentry) (default: `true`) automatically registers mango as a session.
+   **Option B — Display manager autologin:** Autologin via an existing display manager (e.g. SDDM, GDM). [`addLoginEntry`](/wm/nix-options#addloginentry) (default: `true`) automatically registers mango as a session.
 
    ```nix
    services.displayManager = {
@@ -247,7 +247,7 @@ The repository provides a Flake with a NixOS module.
 
 5. **All available options**
 
-   See [Nix Module Options](/docs/nix-options) for the full list of NixOS and Home Manager options.
+   See [Nix Module Options](/wm/nix-options) for the full list of NixOS and Home Manager options.
 
 ---
 
@@ -305,7 +305,7 @@ You will need to build `wlroots` and `scenefx` manually as well.
    ```bash
    git clone -b 0.20.2 https://gitlab.freedesktop.org/wlroots/wlroots.git
    cd wlroots
-   meson build -Dprefix=/usr
+   meson setup build -Dprefix=/usr
    sudo ninja -C build install
    ```
 
@@ -315,7 +315,7 @@ You will need to build `wlroots` and `scenefx` manually as well.
    ```bash
    git clone -b 0.5 https://github.com/wlrfx/scenefx.git
    cd scenefx
-   meson build -Dprefix=/usr
+   meson setup build -Dprefix=/usr
    sudo ninja -C build install
    ```
 
@@ -324,6 +324,6 @@ You will need to build `wlroots` and `scenefx` manually as well.
    ```bash
    git clone https://github.com/mangowm/mango.git
    cd mango
-   meson build -Dprefix=/usr
+   meson setup build -Dprefix=/usr
    sudo ninja -C build install
    ```

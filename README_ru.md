@@ -2,7 +2,7 @@
 
 # Mango Wayland Compositor для Termux
 
-> Нативный порт [mango](https://github.com/mangowm/mango) 0.18.5 для Termux/Android, запускающийся внутри Termux:X11 без PRoot. Только Qualcomm Adreno.
+> Нативный порт [mango](https://github.com/mangowm/mango) 0.19.11 для Termux/Android, запускающийся внутри Termux:X11 без PRoot. Только Qualcomm Adreno.
 > Сессия использует приватный стек KGSL Mesa (Turnip + Zink на Adreno); перед установкой сделайте резервную копию данных.
 
 ## Содержание
@@ -16,6 +16,7 @@
 - [7. Устранение неполадок](#7-устранение-неполадок)
 - [8. Showcase](#8-showcase)
 - [9. Документация](#9-документация)
+- [10. Участники](#10-участники)
 
 ## 1. Обзор
 
@@ -29,6 +30,11 @@ Mango — Wayland-композитор. Этот репозиторий — ег
 - Клиенты сессии используют приватный стек Freedreno/KGSL Mesa.
 - Альтернативные пути: Android EGL/AHardwareBuffer (`ahb`) и программный рендеринг (`pixman`).
 - Для X11-приложений предоставляется вложенный Xwayland.
+
+Порт отслеживает upstream MangoWM 0.19.11. Новые возможности upstream включены,
+в частности **Workspace Overview** (`toggleworkspaceoverview`): каждый тег
+отображается как превью отдельного рабочего пространства, а окна можно
+перетаскивать между пространствами.
 
 Ограничения:
 
@@ -124,7 +130,16 @@ Mango ищет конфигурацию в следующем порядке:
 
 `config.conf` — установленный по умолчанию на Termux. Поддерживаются модульные конфигурации с `source=./file.conf` (например, `source=./mics.conf` для автозапуска Noctalia).
 
-Перечитывайте через `Super+R` или перезапускайте `mango-termux --restart`. Горячие клавиши по умолчанию: `Super+R` (перечитать), `Super+M` (выйти), `Alt+Q` (закрыть), `Alt+Return` (терминал), `Alt+F` (полноэкранный режим).
+Вывод Termux:X11 автоматически подстраивается под корневое окно хоста, поэтому
+`monitor_rule` не обязателен. Используйте его только для переопределения
+параметров вывода, например масштаба или частоты обновления:
+
+```ini
+monitor_rule=name:X11-1,scale:1.5
+monitor_rule=name:X11-1,width:1920,height:1080,refresh:60,scale:1
+```
+
+Перечитывайте через `Super+R` или перезапускайте `mango-termux --restart`. Горячие клавиши по умолчанию: `Super+R` (перечитать), `Super+M` (выйти), `Alt+Q` (закрыть), `Alt+Return` (терминал), `Alt+F` (полноэкранный режим). Workspace Overview можно назначить через `bind=SUPER,Tab,toggleworkspaceoverview,all`; см. [docs/window-management/overview.md](docs/window-management/overview.md).
 
 Проверьте или мигрируйте конфигурацию:
 
@@ -168,3 +183,15 @@ mango-termux --gpu-probe --check
 - [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) — форк, нужный Noctalia; сам MangoWM работает на стоковом `wlroots` из Termux.
 - Upstream-проект: [mangowm/mango](https://github.com/mangowm/mango)
 - Лицензия: см. [LICENSE](LICENSE).
+
+## 10. Участники
+
+Спасибо всем, кто помог сделать порт для Termux рабочим:
+
+- **[@OceanSt0ne](https://github.com/OceanSt0ne)** — порт Termux, упаковка,
+  рендеринг KGSL/Turnip + Zink, интеграция Noctalia и поддержка проекта.
+- **[@GeneralKaos666](https://github.com/GeneralKaos666)** — исправления
+  установки Noctalia в Termux, подгонка размера вывода X11 и исправления
+  плавающих/полноэкранных окон XWayland.
+
+Полный список вкладов смотрите в истории репозитория.
