@@ -106,7 +106,7 @@ mango-termux --restart
 - `noctalia --diagnose` печатает найденный Wayland-сокет, рендерер, загрузчик, rootfs и нативный бинарник. `NOCTALIA_VERBOSE=1` печатает тот же блок перед обычным запуском.
 
 - Лаунчер задаёт нативные `PREFIX`, `HOME`, `SHELL` (fish, запасной bash), `TMPDIR`, `XDG_RUNTIME_DIR=$PREFIX/tmp` и `PATH=$PREFIX/bin:/system/bin:/system/xbin`.
-- При чтении `$PREFIX/tmp/mango-session.env` он сохраняет унаследованные `WAYLAND_DISPLAY` и `MANGO_INSTANCE_SIGNATURE`, а затем восстанавливает их.
+- При чтении `$PREFIX/tmp/mango-session.env` он сохраняет унаследованные `WAYLAND_DISPLAY`, `DISPLAY` и `MANGO_INSTANCE_SIGNATURE`, а затем восстанавливает их.
 - Он загружает `$PREFIX/libexec/mango-termux/runtime.env`; отсутствующий или устаревший runtime, непригодный rootfs или отличающийся явный `NOCTALIA_ROOTFS` приводят к остановке с требованием перезапустить установщик.
 - Прямой режим включён по умолчанию (`NOCTALIA_DIRECT_LOADER=1`) и выполняет команду ниже; при `NOCTALIA_DIRECT_LOADER=0` используется патченный `$NOCTALIA_NATIVE_BIN`, если он существует.
 - Ни один запуск не сканирует rootfs и не пересоздаёт символические ссылки. Запуск без аргументов берёт `flock`; `msg`, `--version` и `--help` обходят и блокировку, и повторный запуск через D-Bus под защитой `NOCTALIA_DBUS_WRAPPED=1`.

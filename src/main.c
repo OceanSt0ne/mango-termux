@@ -246,6 +246,24 @@ void cleanup_listeners(void) {
 #endif
 }
 
+#ifdef XWAYLAND
+void mango_publish_xwayland_display(void) {
+	if (!server.xwayland || !server.xwayland->display_name)
+		return;
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	if (!runtime || runtime[0] == '\0')
+		return;
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s/mango-xwayland-display", runtime);
+	FILE *f = fopen(path, "w");
+	if (!f)
+		return;
+	fprintf(f, "%s\n", server.xwayland->display_name);
+	fclose(f);
+	chmod(path, 0600);
+}
+#endif
+
 void cleanup(void) {
 	server.allow_frame_scheduling = false;
 
@@ -256,6 +274,12 @@ void cleanup(void) {
 	config_error_nag_destroy();
 	cleanup_listeners();
 #ifdef XWAYLAND
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	if (runtime && runtime[0] != '\0') {
+		char path[PATH_MAX];
+		snprintf(path, sizeof(path), "%s/mango-xwayland-display", runtime);
+		unlink(path);
+	}
 	wlr_xwayland_destroy(server.xwayland);
 	server.xwayland = NULL;
 #endif
@@ -1200,6 +1224,7 @@ void setup(void) {
 					  &server.new_xwayland_surface_listener);
 
 		setenv("DISPLAY", server.xwayland->display_name, 1);
+		mango_publish_xwayland_display();
 	} else {
 		mango_error(
 			true, WLR_ERROR,
