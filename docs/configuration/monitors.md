@@ -306,6 +306,11 @@ late `ConfigureRequest` cannot shrink a fullscreen window back to a small size,
 and a window that claims fullscreen without actually covering the monitor stays
 below the top bar.
 
+In the Termux/Mango session the nested Xwayland exposes no DRI3, so the freedreno
+Vulkan backend cannot present X11 surfaces; WordCraft and DeckCraft therefore run
+on native Wayland by default (`WORDCRAFT_WAYLAND=1`, `DECKCRAFT_WAYLAND=1`), and
+PhotoCraft selects Wayland automatically.
+
 `xwayland_ignore_scale=1` keeps X11 buffers at 1:1 physical pixels: sharp, but a
 960 px window stays 960 physical pixels and therefore looks smaller relative to
 a scaled Wayland UI. Set it to `0` (the default) to scale X11 windows with

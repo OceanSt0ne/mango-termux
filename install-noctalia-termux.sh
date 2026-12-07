@@ -1253,6 +1253,7 @@ clear_foreign_env() {
 
 inherit_wayland="${WAYLAND_DISPLAY-}"
 inherit_signature="${MANGO_INSTANCE_SIGNATURE-}"
+inherit_display="${DISPLAY-}"
 requested_rootfs="${NOCTALIA_ROOTFS-}"
 
 fixed_prefix="$PREFIX"
@@ -1272,6 +1273,9 @@ if [[ -n $inherit_wayland ]]; then
 fi
 if [[ -n $inherit_signature ]]; then
   export MANGO_INSTANCE_SIGNATURE="$inherit_signature"
+fi
+if [[ -n $inherit_display ]]; then
+  export DISPLAY="$inherit_display"
 fi
 
 PREFIX="$fixed_prefix"

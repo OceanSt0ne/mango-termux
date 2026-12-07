@@ -709,6 +709,13 @@ export MANGO_NO_DMABUF=0
 # to pick 8-bit configs (Config ID 26) instead of 10-bit (Config ID 1).
 export WLR_SHM_8BIT_ONLY=1
 
+# ArtCraft (WordCraft/DeckCraft) default to X11 when DISPLAY is set, but the
+# nested Xwayland exposes no DRI3 and the freedreno Vulkan backend aborts on
+# X11 surfaces. They run natively on Wayland, so make that the session default.
+: "${WORDCRAFT_WAYLAND:=1}"
+: "${DECKCRAFT_WAYLAND:=1}"
+export WORDCRAFT_WAYLAND DECKCRAFT_WAYLAND
+
 # Restart was parsed with the other CLI arguments above.
 
 : "${XDG_RUNTIME_DIR:=${TMPDIR:-$prefix/tmp}}"
@@ -764,6 +771,8 @@ persist_session_env() {
       MANGO_LOW_END_GPU \
       MANGO_NO_DMABUF \
       WLR_SHM_8BIT_ONLY \
+      WORDCRAFT_WAYLAND \
+      DECKCRAFT_WAYLAND \
       LD_LIBRARY_PATH \
       LIBGL_DRIVERS_PATH \
       GBM_BACKENDS_PATH \
@@ -798,6 +807,41 @@ persist_session_env() {
     return 0
   fi
   chmod 0600 "$out" 2>/dev/null || true
+}
+
+# The compositor publishes its nested Xwayland display in
+# $XDG_RUNTIME_DIR/mango-xwayland-display once it is created. Rewrite the
+# persisted DISPLAY so apps launched later (launcher, fresh shell) target the
+# managed Xwayland server instead of the outer Termux:X11 host display.
+refresh_session_display() {
+  local dir="$prefix/tmp"
+  local out="$dir/mango-session.env"
+  local file="${XDG_RUNTIME_DIR:-$dir}/mango-xwayland-display"
+  local i xd tmp
+  for i in $(seq 1 30); do
+    if [[ -s "$file" ]]; then
+      xd="$(tr -d '\r\n' <"$file" 2>/dev/null)"
+      [[ -n "$xd" ]] && break
+    fi
+    sleep 0.1
+  done
+  [[ -n "${xd:-}" ]] || return 0
+  [[ -f "$out" ]] || return 0
+  tmp="$(mktemp "$dir/.mango-session.env.XXXXXX" 2>/dev/null)" || return 0
+  if ! awk -v d="$xd" '
+      /^export DISPLAY=/ { print "export DISPLAY=" d; seen = 1; next }
+      { print }
+      END { if (!seen) print "export DISPLAY=" d }
+    ' "$out" >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 0
+  fi
+  chmod 0600 "$tmp" 2>/dev/null || true
+  if mv -f "$tmp" "$out" 2>/dev/null; then
+    chmod 0600 "$out" 2>/dev/null || true
+  else
+    rm -f "$tmp"
+  fi
 }
 
 # Remove wayland-N sockets/locks left behind by a killed compositor, so mango
@@ -1242,6 +1286,8 @@ stream_mango_logs() {
   return $mango_exit_code
 }
 
+rm -f "${XDG_RUNTIME_DIR:-$prefix/tmp}/mango-xwayland-display"
+
 if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
   # Launch the restarted compositor with live log streaming
   LOG_FILE="$prefix/tmp/mango-session.log"
@@ -1250,6 +1296,7 @@ if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
 
   "$bin" "${mango_args[@]}" < /dev/null >>"$LOG_FILE" 2>&1 &
   mango_restart_pid=$!
+  refresh_session_display
 
   # Bring Termux:X11 to foreground after mango starts rendering
   sleep 0.2
@@ -1269,6 +1316,7 @@ echo "Log file: $LOG_FILE" >&2
 
 "$bin" "${mango_args[@]}" < /dev/null >>"$LOG_FILE" 2>&1 &
 mango_pid=$!
+refresh_session_display
 
 # Give mango a moment to create its window and send first frame, then bring X11 to front
 sleep 0.2

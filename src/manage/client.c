@@ -5323,6 +5323,8 @@ void handle_xwayland_surface_set_hints(struct wl_listener *listener,
 void handle_xwayland_ready(struct wl_listener *listener, void *data) {
 	struct wlr_xcursor *xcursor;
 
+	mango_publish_xwayland_display();
+
 	/* assign the one and only seat */
 	wlr_xwayland_set_seat(server.xwayland, server.seat);
 

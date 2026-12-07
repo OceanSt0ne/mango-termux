@@ -249,6 +249,10 @@ struct MangoServer {
 
 extern struct MangoServer server;
 
+#ifdef XWAYLAND
+void mango_publish_xwayland_display(void);
+#endif
+
 /* Create the renderer suitable for this build/backend. */
 struct wlr_renderer *mango_renderer_create(struct wlr_backend *backend);
 struct wlr_allocator *mango_allocator_create(struct wlr_backend *backend,

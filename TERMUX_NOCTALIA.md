@@ -165,7 +165,7 @@ byte-identical; an old launcher is backed up once as `.proot-bak` or `.mango-bak
 
 - The launcher sets native `PREFIX`, `HOME`, `SHELL` (fish, fallback bash), `TMPDIR`,
   `XDG_RUNTIME_DIR=$PREFIX/tmp`, and `PATH=$PREFIX/bin:/system/bin:/system/xbin`.
-- It preserves inherited `WAYLAND_DISPLAY` and `MANGO_INSTANCE_SIGNATURE` while sourcing
+- It preserves inherited `WAYLAND_DISPLAY`, `DISPLAY`, and `MANGO_INSTANCE_SIGNATURE` while sourcing
   `$PREFIX/tmp/mango-session.env`, then restores them.
 - It loads `$PREFIX/libexec/mango-termux/runtime.env`; a missing or stale runtime, an unusable rootfs, or a
   differing explicit `NOCTALIA_ROOTFS` aborts and asks for an installer rerun.
