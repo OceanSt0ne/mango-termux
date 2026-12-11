@@ -5,5 +5,6 @@
 
 void xwayland_primary_init(void);
 void xwayland_primary_update(void);
+void xwayland_primary_close(void);
 
 #endif

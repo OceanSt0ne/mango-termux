@@ -155,11 +155,17 @@ static bool ahb_buffer_get_dmabuf(struct wlr_buffer *wlr_buffer,
 
 bool termux_ahb_buffer_get_dmabuf(struct wlr_buffer *wlr_buffer,
 		struct wlr_dmabuf_attributes *attribs) {
-	if (!ahb_buffer_is_ours(wlr_buffer)) {
+	if (!wlr_buffer || !attribs || !ahb_buffer_is_ours(wlr_buffer)) {
 		return false;
 	}
 
 	struct ahb_buffer *buffer = wl_container_of(wlr_buffer, buffer, base);
+	if (wlr_buffer->width <= 0 || wlr_buffer->height <= 0 ||
+			buffer->fd < 0 || buffer->stride < 4 ||
+			buffer->stride % 4 != 0 ||
+			buffer->stride > UINT32_MAX / 4) {
+		return false;
+	}
 	*attribs = (struct wlr_dmabuf_attributes){0};
 	attribs->width = wlr_buffer->width;
 	attribs->height = wlr_buffer->height;
@@ -174,7 +180,15 @@ bool termux_ahb_buffer_get_dmabuf(struct wlr_buffer *wlr_buffer,
 
 static bool ahb_buffer_get_shm(struct wlr_buffer *wlr_buffer,
 		struct wlr_shm_attributes *attribs) {
+	if (!wlr_buffer || !attribs)
+		return false;
 	struct ahb_buffer *buffer = wl_container_of(wlr_buffer, buffer, base);
+	if (wlr_buffer->width <= 0 || wlr_buffer->height <= 0 ||
+			buffer->fd < 0 || buffer->stride < 4 ||
+			buffer->stride % 4 != 0 ||
+			buffer->stride > UINT32_MAX / 4) {
+		return false;
+	}
 	attribs->fd = buffer->fd;
 	attribs->format = buffer->drm_format;
 	/*
@@ -239,6 +253,12 @@ static struct wlr_buffer *ahb_allocator_create_buffer(
 		const struct wlr_drm_format *format) {
 	(void)allocator;
 
+	if (!format || width <= 0 || height <= 0) {
+		wlr_log(WLR_ERROR, "AHB: invalid buffer format or size %dx%d",
+			width, height);
+		return NULL;
+	}
+
 	uint32_t ahb_format;
 	if (!drm_to_ahb(format->format, &ahb_format)) {
 		wlr_log(WLR_ERROR, "AHB: unsupported DRM format 0x%" PRIX32,
@@ -267,8 +287,15 @@ static struct wlr_buffer *ahb_allocator_create_buffer(
 	AHardwareBuffer_describe(ahb, &got);
 	const struct ahb_native_handle *handle =
 		AHardwareBuffer_getNativeHandle(ahb);
-	if (handle == NULL || handle->numFds < 1) {
+	if (handle == NULL || handle->numFds < 1 || handle->data[0] < 0) {
 		wlr_log(WLR_ERROR, "AHB: no native handle");
+		AHardwareBuffer_release(ahb);
+		return NULL;
+	}
+	if (got.width == 0 || got.height == 0 || got.stride == 0 ||
+			got.stride > UINT32_MAX / 4) {
+		wlr_log(WLR_ERROR, "AHB: invalid described buffer %ux%u stride=%u",
+			got.width, got.height, got.stride);
 		AHardwareBuffer_release(ahb);
 		return NULL;
 	}

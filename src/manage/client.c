@@ -28,6 +28,8 @@
 #include "mango/switcher/switcher.h"
 #include "mango/workspace_overview/workspace_overview.h"
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
 #include <scenefx/render/fx_renderer/fx_renderer.h>
 #include <scenefx/types/fx/blur_data.h>
 #include <scenefx/types/fx/clipped_region.h>
@@ -69,12 +71,36 @@ int32_t client_is_x11(Client *c) {
 	return 0;
 }
 struct wlr_surface *client_surface(Client *c) {
+	if (!c)
+		return NULL;
 #ifdef XWAYLAND
-	if (client_is_x11(c))
+	if (client_is_x11(c)) {
+		if (!c->surface.xwayland)
+			return NULL;
 		return c->surface.xwayland->surface;
+	}
 #endif
+	if (!c->surface.xdg)
+		return NULL;
 	return c->surface.xdg->surface;
 }
+
+bool client_surface_mapped(Client *c) {
+	struct wlr_surface *surface = client_surface(c);
+	return surface && surface->mapped;
+}
+
+#ifdef XWAYLAND
+/* Removes a listener only when it is currently linked, leaving it reinitialised
+ * so a second teardown pass is harmless. */
+static void client_listener_remove(struct wl_listener *listener) {
+	if (listener->link.prev && listener->link.next &&
+		listener->link.prev != &listener->link) {
+		wl_list_remove(&listener->link);
+		wl_list_init(&listener->link);
+	}
+}
+#endif
 
 bool client_stay_focused_blocks(Client *incoming) {
 	Client *current =
@@ -347,9 +373,14 @@ int32_t client_is_rendered_on_mon(Client *c, Monitor *m) {
 	 * Usually VISIBLEON suffices and is also faster. */
 	struct wlr_surface_output *s;
 	int32_t unused_lx, unused_ly;
+	if (!c || !m || !c->scene)
+		return 0;
+	struct wlr_surface *surface = client_surface(c);
+	if (!surface)
+		return 0;
 	if (!wlr_scene_node_coords(&c->scene->node, &unused_lx, &unused_ly))
 		return 0;
-	wl_list_for_each(s, &client_surface(c)->current_outputs,
+	wl_list_for_each(s, &surface->current_outputs,
 					 link) if (s->output == m->wlr_output) return 1;
 	return 0;
 }
@@ -637,11 +668,40 @@ void client_update_xwayland_dest_size(Client *c) {
 	}
 #endif
 }
+#ifdef XWAYLAND
+static void client_xwayland_configure_clamped(Client *c, int32_t x, int32_t y,
+											  int32_t width, int32_t height) {
+	if (!c || !c->surface.xwayland)
+		return;
+
+	if (x < INT16_MIN)
+		x = INT16_MIN;
+	else if (x > INT16_MAX)
+		x = INT16_MAX;
+	if (y < INT16_MIN)
+		y = INT16_MIN;
+	else if (y > INT16_MAX)
+		y = INT16_MAX;
+	if (width < 1)
+		width = 1;
+	else if (width > INT16_MAX)
+		width = INT16_MAX;
+	if (height < 1)
+		height = 1;
+	else if (height > INT16_MAX)
+		height = INT16_MAX;
+
+	wlr_xwayland_surface_configure(c->surface.xwayland, x, y, width, height);
+}
+#endif
+
 uint32_t client_set_size(Client *c, uint32_t width, uint32_t height,
 						 bool force_configure) {
 #ifdef XWAYLAND
 	if (client_is_x11(c)) {
 		struct wlr_xwayland_surface *surface = c->surface.xwayland;
+		if (!surface)
+			return 0;
 
 		/* Configure uses physical sizes (see client_get_x11_geometry). */
 		struct wlr_box xgeo;
@@ -655,10 +715,22 @@ uint32_t client_set_size(Client *c, uint32_t width, uint32_t height,
 		int32_t width = xw;
 		int32_t height = xh;
 
-		if (size_hints && xw < (int32_t)size_hints->min_width)
+		if (size_hints && size_hints->min_width > 0 &&
+			size_hints->min_width <= INT16_MAX &&
+			xw < (int32_t)size_hints->min_width)
 			width = size_hints->min_width;
-		if (size_hints && xh < (int32_t)size_hints->min_height)
+		if (size_hints && size_hints->min_height > 0 &&
+			size_hints->min_height <= INT16_MAX &&
+			xh < (int32_t)size_hints->min_height)
 			height = size_hints->min_height;
+		if (width < 1)
+			width = 1;
+		else if (width > INT16_MAX)
+			width = INT16_MAX;
+		if (height < 1)
+			height = 1;
+		else if (height > INT16_MAX)
+			height = INT16_MAX;
 
 		/*
 		 * Skip an identical repeat: arrange reflows the same box many times
@@ -676,8 +748,7 @@ uint32_t client_set_size(Client *c, uint32_t width, uint32_t height,
 		c->xwl_req_y = xy;
 		c->xwl_req_w = width;
 		c->xwl_req_h = height;
-		wlr_xwayland_surface_configure(c->surface.xwayland, xx, xy, width,
-									   height);
+		client_xwayland_configure_clamped(c, xx, xy, width, height);
 		return 1;
 	}
 #endif
@@ -841,7 +912,7 @@ int32_t client_wants_fullscreen(Client *c) {
 
 static void client_move_to_requested_fullscreen_output(Client *c) {
 	if (!c || client_is_x11(c) || !c->surface.xdg ||
-		!c->surface.xdg->toplevel || !client_surface(c)->mapped || !c->mon)
+		!c->surface.xdg->toplevel || !client_surface_mapped(c) || !c->mon)
 		return;
 
 	if (!client_wants_fullscreen(c))
@@ -889,9 +960,14 @@ void client_set_size_bound(Client *c) {
 	struct wlr_xdg_toplevel *toplevel;
 	struct wlr_xdg_toplevel_state state;
 
+	if (!c)
+		return;
+
 #ifdef XWAYLAND
 	if (client_is_x11(c)) {
 		struct wlr_xwayland_surface *surface = c->surface.xwayland;
+		if (!surface)
+			return;
 		xcb_size_hints_t *size_hints = surface->size_hints;
 
 		if (!size_hints)
@@ -899,20 +975,34 @@ void client_set_size_bound(Client *c) {
 
 		/* size_hints are X11 physical sizes; convert back to logical before
 		 * comparing. */
-		float scale = c->xwayland_scale > 0.f ? c->xwayland_scale : 1.f;
+		float scale = isfinite(c->xwayland_scale) && c->xwayland_scale > 0.f
+						  ? c->xwayland_scale
+						  : 1.f;
 		int32_t min_w = (int32_t)roundf(size_hints->min_width / scale);
 		int32_t min_h = (int32_t)roundf(size_hints->min_height / scale);
 		int32_t max_w = (int32_t)roundf(size_hints->max_width / scale);
 		int32_t max_h = (int32_t)roundf(size_hints->max_height / scale);
 
-		if ((uint32_t)c->geom.width - 2 * c->bw < (uint32_t)min_w && min_w > 0)
-			c->geom.width = min_w + 2 * c->bw;
-		if ((uint32_t)c->geom.height - 2 * c->bw < (uint32_t)min_h && min_h > 0)
-			c->geom.height = min_h + 2 * c->bw;
-		if ((uint32_t)c->geom.width - 2 * c->bw > (uint32_t)max_w && max_w > 0)
-			c->geom.width = max_w + 2 * c->bw;
-		if ((uint32_t)c->geom.height - 2 * c->bw > (uint32_t)max_h && max_h > 0)
-			c->geom.height = max_h + 2 * c->bw;
+		if (min_w <= 0 || min_w > INT16_MAX)
+			min_w = 0;
+		if (min_h <= 0 || min_h > INT16_MAX)
+			min_h = 0;
+		if (max_w <= 0 || max_w > INT16_MAX)
+			max_w = 0;
+		if (max_h <= 0 || max_h > INT16_MAX)
+			max_h = 0;
+
+		int32_t cur_w = c->geom.width - 2 * (int32_t)c->bw;
+		int32_t cur_h = c->geom.height - 2 * (int32_t)c->bw;
+
+		if (min_w > 0 && cur_w < min_w)
+			c->geom.width = min_w + 2 * (int32_t)c->bw;
+		if (min_h > 0 && cur_h < min_h)
+			c->geom.height = min_h + 2 * (int32_t)c->bw;
+		if (max_w > 0 && cur_w > max_w)
+			c->geom.width = max_w + 2 * (int32_t)c->bw;
+		if (max_h > 0 && cur_h > max_h)
+			c->geom.height = max_h + 2 * (int32_t)c->bw;
 		return;
 	}
 #endif
@@ -1128,7 +1218,7 @@ Client *center_tiled_select(Monitor *m) {
 	int64_t distance;
 	wl_list_for_each(c, &server.clients, link) {
 		if (c && VISIBLEON(c, m) && ISSCROLLTILED(c) &&
-			client_surface(c)->mapped && !c->isfloating &&
+			client_surface_mapped(c) && !c->isfloating &&
 			!client_is_unmanaged(c)) {
 			dirx = c->geom.x + c->geom.width / 2 - (m->w.x + m->w.width / 2);
 			diry = c->geom.y + c->geom.height / 2 - (m->w.y + m->w.height / 2);
@@ -1318,7 +1408,7 @@ Client *client_focus_top(Monitor *m) {
 	wl_list_for_each(c, &server.focus_stack, flink) {
 		if (c->iskilling || c->isunglobal)
 			continue;
-		if (VISIBLEON(c, m) && client_surface(c)->mapped)
+		if (VISIBLEON(c, m) && client_surface_mapped(c))
 			return c;
 	}
 	return NULL;
@@ -1970,7 +2060,7 @@ void apply_window_snap(Client *c) {
 	ch = c->geom.height - 2 * cbw;
 
 	Client *tc = NULL;
-	if (!c || !c->mon || !client_surface(c)->mapped || c->iskilling)
+	if (!c || !c->mon || !client_surface_mapped(c) || c->iskilling)
 		return;
 
 	/* Workspace overview keeps the drop position under the pointer. Applying
@@ -1982,7 +2072,7 @@ void apply_window_snap(Client *c) {
 
 	wl_list_for_each(tc, &server.clients, link) {
 		if (tc && tc->isfloating && !tc->iskilling &&
-			client_surface(tc)->mapped && VISIBLEON(tc, c->mon)) {
+			client_surface_mapped(tc) && VISIBLEON(tc, c->mon)) {
 
 			tcbw = !server.render_border || tc->fake_no_border ? tc->bw : 0;
 			tcx = tc->geom.x + tcbw;
@@ -2077,8 +2167,13 @@ void client_update_geometry(Client *c) {
 }
 
 void client_init_xwayland(Client *c) {
+	if (!c)
+		return;
 	if (client_is_x11(c)) {
 #ifdef XWAYLAND
+		struct wlr_surface *surface = client_surface(c);
+		if (!surface || !c->scene_surface)
+			return;
 		/* Records the XWayland root buffer node. */
 		struct wlr_scene_node *child;
 		wl_list_for_each(child, &c->scene_surface->children, link) {
@@ -2096,7 +2191,7 @@ void client_init_xwayland(Client *c) {
 		}
 		/* After scene processing, force the root surface to display its logical
 		 * size. */
-		LISTEN(&client_surface(c)->events.commit, &c->commmitx11,
+		LISTEN(&surface->events.commit, &c->commmitx11,
 			   handle_xwayland_surface_commit);
 #endif
 	}
@@ -2127,8 +2222,8 @@ bool client_init_unmanaged(Client *c) {
 		}
 		xwayland_logical_to_x11(&xgeo, c->xwayland_scale);
 		wlr_scene_node_set_position(&c->scene->node, geo.x, geo.y);
-		wlr_xwayland_surface_configure(c->surface.xwayland, xgeo.x, xgeo.y,
-									   xgeo.width, xgeo.height);
+		client_xwayland_configure_clamped(c, xgeo.x, xgeo.y, xgeo.width,
+										  xgeo.height);
 		/*
 		 * Set dest_size immediately from the buffer actual size (logical =
 		 * buffer/scale) so the first frame does not show at physical size and
@@ -2447,16 +2542,19 @@ void handle_client_map(struct wl_listener *listener, void *data) {
 	Client *c = wl_container_of(listener, c, map);
 	int32_t i = 0;
 
+	struct wlr_surface *surface = client_surface(c);
+	if (!surface)
+		return;
+
 	c->id = generate_client_id();
 
 	/* Create scene tree for this client and its border */
-	c->scene = client_surface(c)->data =
-		wlr_scene_tree_create(server.layers[LyrTile]);
+	c->scene = surface->data = wlr_scene_tree_create(server.layers[LyrTile]);
 	wlr_scene_node_set_enabled(&c->scene->node, c->type != XDGShell);
 	c->scene_surface =
 		c->type == XDGShell
 			? wlr_scene_xdg_surface_create(c->scene, c->surface.xdg)
-			: wlr_scene_subsurface_tree_create(c->scene, client_surface(c));
+			: wlr_scene_subsurface_tree_create(c->scene, surface);
 	mango_scene_node_set(&c->scene->node, c->type, c);
 
 	client_init_xwayland(c);
@@ -2933,6 +3031,10 @@ void handle_client_destroy(struct wl_listener *listener, void *data) {
 		wl_list_remove(&c->configure.link);
 		wl_list_remove(&c->dissociate.link);
 		wl_list_remove(&c->set_hints.link);
+		client_listener_remove(&c->commmitx11);
+		client_listener_remove(&c->set_geometry);
+		client_listener_remove(&c->map);
+		client_listener_remove(&c->unmap);
 	} else
 #endif
 	{
@@ -3045,7 +3147,7 @@ void handle_client_activation_request(struct wl_listener *listener,
 	if (client_stay_focused_blocks(c)) {
 		if (c != client_focus_top(server.selected_monitor)) {
 			c->isurgent = 1;
-			if (client_surface(c)->mapped)
+			if (client_surface_mapped(c))
 				client_update_border_color(c);
 		}
 		return;
@@ -3064,7 +3166,7 @@ void handle_client_activation_request(struct wl_listener *listener,
 		client_active(c);
 	} else if (c != client_focus_top(server.selected_monitor)) {
 		c->isurgent = 1;
-		if (client_surface(c)->mapped)
+		if (client_surface_mapped(c))
 			client_update_border_color(c);
 		printstatus(IPC_WATCH_ARRANGGE);
 	}
@@ -3150,7 +3252,7 @@ void client_focus(Client *c, int32_t lift) {
 	if (c && c->iskilling)
 		return;
 
-	if (c && !client_surface(c)->mapped)
+	if (c && !client_surface_mapped(c))
 		return;
 
 	if (c && client_should_ignore_focus(c) && client_is_x11_popup(c))
@@ -3275,7 +3377,7 @@ void client_focus(Client *c, int32_t lift) {
 			(!VISIBLEON(server.selected_monitor->sel,
 						server.selected_monitor) ||
 			 server.selected_monitor->sel->iskilling ||
-			 !client_surface(server.selected_monitor->sel)->mapped)) {
+			 !client_surface_mapped(server.selected_monitor->sel))) {
 			server.selected_monitor->sel->isfocusing = false;
 			client_set_unfocused_opacity_animation(
 				server.selected_monitor->sel);
@@ -3619,7 +3721,7 @@ void client_set_floating(Client *c, int32_t floating, bool want_animation) {
 	c->isfloating = floating;
 	bool window_size_outofrange = false;
 
-	if (!c || !c->mon || !client_surface(c)->mapped || c->iskilling)
+	if (!c || !c->mon || !client_surface_mapped(c) || c->iskilling)
 		return;
 
 	target_box = c->geom;
@@ -3702,7 +3804,7 @@ void client_set_fullscreen(
 	bool rearrange) // Uses the custom fullscreen proxy for its own fullscreen.
 {
 
-	if (!c || !c->mon || !client_surface(c)->mapped || c->iskilling ||
+	if (!c || !c->mon || !client_surface_mapped(c) || c->iskilling ||
 		c == server.grab_client)
 		return;
 
@@ -3771,7 +3873,7 @@ void client_set_maximize_screen(Client *c, int32_t maximizescreen,
 								bool rearrange) {
 	struct wlr_box maximizescreen_box;
 	int32_t gappoh, gappov;
-	if (!c || !c->mon || !client_surface(c)->mapped || c->iskilling ||
+	if (!c || !c->mon || !client_surface_mapped(c) || c->iskilling ||
 		c == server.grab_client)
 		return;
 
@@ -4360,7 +4462,7 @@ void client_move_to_monitor(Client *c, Client *target, int32_t dir) {
 }
 
 void client_update_oldmonname_record(Client *c, Monitor *m) {
-	if (!c || c->iskilling || !client_surface(c)->mapped)
+	if (!c || c->iskilling || !client_surface_mapped(c))
 		return;
 	memset(c->oldmonname, 0, sizeof(c->oldmonname));
 	strncpy(c->oldmonname, m->wlr_output->name, sizeof(c->oldmonname) - 1);
@@ -4938,7 +5040,7 @@ void client_send_frame_done(Client *c, const struct timespec *now) {
 }
 
 bool client_force_render(Client *c) {
-	if (!c || !c->mon || c->iskilling || !client_surface(c)->mapped ||
+	if (!c || !c->mon || c->iskilling || !client_surface_mapped(c) ||
 		c->scene->node.enabled)
 		return false;
 
@@ -4998,34 +5100,53 @@ void xwayland_screen_origin(int32_t *x, int32_t *y) {
 	*y = server.scene_geometry.y;
 }
 
+static int32_t xwayland_round_clamped(float value) {
+	if (isnan(value))
+		return 0;
+	if (value >= (float)INT32_MAX)
+		return INT32_MAX;
+	if (value <= (float)INT32_MIN)
+		return INT32_MIN;
+	return (int32_t)roundf(value);
+}
+
 /* Wayland logical coordinates -> X11 physical coordinates. */
 void xwayland_logical_to_x11(struct wlr_box *box, float scale) {
-	if (scale <= 0.f)
+	if (!box)
+		return;
+	if (!isfinite(scale) || scale <= 0.f)
 		scale = 1.f;
 	int32_t ox, oy;
 	xwayland_screen_origin(&ox, &oy);
-	box->x = (int32_t)roundf((box->x - ox) * scale);
-	box->y = (int32_t)roundf((box->y - oy) * scale);
-	box->width = (int32_t)roundf(box->width * scale);
-	box->height = (int32_t)roundf(box->height * scale);
+	box->x = xwayland_round_clamped(((float)box->x - (float)ox) * scale);
+	box->y = xwayland_round_clamped(((float)box->y - (float)oy) * scale);
+	box->width = xwayland_round_clamped((float)box->width * scale);
+	box->height = xwayland_round_clamped((float)box->height * scale);
 }
 
 /* X11 physical coordinates -> Wayland logical coordinates. */
 void xwayland_x11_to_logical(struct wlr_box *box, float scale) {
-	if (scale <= 0.f)
+	if (!box)
+		return;
+	if (!isfinite(scale) || scale <= 0.f)
 		scale = 1.f;
 	int32_t ox, oy;
 	xwayland_screen_origin(&ox, &oy);
-	box->x = (int32_t)roundf(box->x / scale) + ox;
-	box->y = (int32_t)roundf(box->y / scale) + oy;
-	box->width = (int32_t)roundf(box->width / scale);
-	box->height = (int32_t)roundf(box->height / scale);
+	box->x = xwayland_round_clamped((float)box->x / scale + (float)ox);
+	box->y = xwayland_round_clamped((float)box->y / scale + (float)oy);
+	box->width = xwayland_round_clamped((float)box->width / scale);
+	box->height = xwayland_round_clamped((float)box->height / scale);
 }
 
 /* X11 (physical) geometry a client window is configured with. Fullscreen X11
  * windows take the output's physical (rotation-aware) resolution: the truncated
  * layout box scaled back (2560 / 1.5 -> 1706 -> 2559) is 1px short of it. */
 void client_get_x11_geometry(Client *c, struct wlr_box *xgeo) {
+	if (!c || !xgeo)
+		return;
+	float scale = isfinite(c->xwayland_scale) && c->xwayland_scale > 0.f
+					  ? c->xwayland_scale
+					  : 1.f;
 	if (config.xwayland_ignore_scale && c->isfullscreen && c->mon &&
 		!client_is_unmanaged(c)) {
 		/* Fullscreen: the window is exactly the output, so configure it with
@@ -5033,8 +5154,10 @@ void client_get_x11_geometry(Client *c, struct wlr_box *xgeo) {
 		int32_t width, height, ox, oy;
 		wlr_output_transformed_resolution(c->mon->wlr_output, &width, &height);
 		xwayland_screen_origin(&ox, &oy);
-		xgeo->x = (int32_t)roundf((c->mon->m.x - ox) * c->xwayland_scale);
-		xgeo->y = (int32_t)roundf((c->mon->m.y - oy) * c->xwayland_scale);
+		xgeo->x = xwayland_round_clamped(
+			((float)c->mon->m.x - (float)ox) * scale);
+		xgeo->y = xwayland_round_clamped(
+			((float)c->mon->m.y - (float)oy) * scale);
 		xgeo->width = width;
 		xgeo->height = height;
 	} else {
@@ -5044,7 +5167,7 @@ void client_get_x11_geometry(Client *c, struct wlr_box *xgeo) {
 		xgeo->y = c->geom.y + (int32_t)c->bw;
 		xgeo->width = c->geom.width - 2 * (int32_t)c->bw;
 		xgeo->height = c->geom.height - 2 * (int32_t)c->bw;
-		xwayland_logical_to_x11(xgeo, c->xwayland_scale);
+		xwayland_logical_to_x11(xgeo, scale);
 	}
 }
 
@@ -5072,8 +5195,8 @@ void handle_xwayland_surface_request_activate(struct wl_listener *listener,
 	Client *c = wl_container_of(listener, c, activate);
 	bool need_arrange = false;
 
-	if (!c || c->iskilling || !c->mon || !c->foreign_toplevel ||
-		client_is_unmanaged(c))
+	if (!c || !c->surface.xwayland || c->iskilling || !c->mon ||
+		!c->foreign_toplevel || client_is_unmanaged(c))
 		return;
 
 	if (c && c->swallowdby)
@@ -5082,7 +5205,7 @@ void handle_xwayland_surface_request_activate(struct wl_listener *listener,
 	if (client_stay_focused_blocks(c)) {
 		if (c != client_focus_top(server.selected_monitor)) {
 			c->isurgent = 1;
-			if (client_surface(c)->mapped)
+			if (client_surface_mapped(c))
 				client_update_border_color(c);
 		}
 		return;
@@ -5123,7 +5246,7 @@ void handle_xwayland_surface_request_activate(struct wl_listener *listener,
 		need_arrange = true;
 	} else if (c != client_focus_top(server.selected_monitor)) {
 		c->isurgent = 1;
-		if (client_surface(c)->mapped)
+		if (client_surface_mapped(c))
 			client_update_border_color(c);
 	}
 
@@ -5137,7 +5260,7 @@ void handle_xwayland_surface_request_activate(struct wl_listener *listener,
 void handle_xwayland_surface_request_configure(struct wl_listener *listener,
 											   void *data) {
 	Client *c = wl_container_of(listener, c, configure);
-	if (!c)
+	if (!c || !c->surface.xwayland)
 		return;
 	struct wlr_xwayland_surface_configure_event *event = data;
 	struct wlr_box new_geo;
@@ -5152,11 +5275,11 @@ void handle_xwayland_surface_request_configure(struct wl_listener *listener,
 	if (!client_is_unmanaged(c) || !parent)
 		fix_xwayland_coordinate(&new_geo);
 
-	if (!client_surface(c) || !client_surface(c)->mapped) {
+	if (!client_surface(c) || !client_surface_mapped(c)) {
 		struct wlr_box xgeo = new_geo;
 		xwayland_logical_to_x11(&xgeo, c->xwayland_scale);
-		wlr_xwayland_surface_configure(c->surface.xwayland, xgeo.x, xgeo.y,
-									   xgeo.width, xgeo.height);
+		client_xwayland_configure_clamped(c, xgeo.x, xgeo.y, xgeo.width,
+										  xgeo.height);
 		return;
 	}
 
@@ -5179,8 +5302,8 @@ void handle_xwayland_surface_request_configure(struct wl_listener *listener,
 		}
 		xwayland_logical_to_x11(&xgeo, c->xwayland_scale);
 		wlr_scene_node_set_position(&c->scene->node, new_geo.x, new_geo.y);
-		wlr_xwayland_surface_configure(c->surface.xwayland, xgeo.x, xgeo.y,
-									   xgeo.width, xgeo.height);
+		client_xwayland_configure_clamped(c, xgeo.x, xgeo.y, xgeo.width,
+										  xgeo.height);
 		return;
 	}
 
@@ -5227,6 +5350,9 @@ void handle_new_xwayland_surface(struct wl_listener *listener, void *data) {
 	struct wlr_xwayland_surface *xsurface = data;
 	Client *c = NULL;
 
+	if (!xsurface)
+		return;
+
 	/* Allocate a Client for this surface */
 	c = xsurface->data = ecalloc(1, sizeof(*c));
 	c->animation_type_open = ANIM_TYPE_UNSET;
@@ -5256,6 +5382,8 @@ void handle_new_xwayland_surface(struct wl_listener *listener, void *data) {
 
 void handle_xwayland_surface_commit(struct wl_listener *listener, void *data) {
 	Client *c = wl_container_of(listener, c, commmitx11);
+	if (!c || !c->surface.xwayland || !c->surface.xwayland->surface)
+		return;
 	struct wlr_surface_state *state = &c->surface.xwayland->surface->current;
 
 	/* Overview card nodes are independent scene_surfaces that auto-update on
@@ -5282,7 +5410,11 @@ void handle_xwayland_surface_commit(struct wl_listener *listener, void *data) {
 void handle_xwayland_surface_associate(struct wl_listener *listener,
 									   void *data) {
 	Client *c = wl_container_of(listener, c, associate);
+	if (!c || !c->surface.xwayland)
+		return;
 	struct wlr_surface *surface = client_surface(c);
+	if (!surface)
+		return;
 
 	LISTEN(&surface->events.map, &c->map, handle_client_map);
 	LISTEN(&surface->events.unmap, &c->unmap, handle_client_unmap);
@@ -5299,8 +5431,12 @@ void handle_xwayland_surface_associate(struct wl_listener *listener,
 void handle_xwayland_surface_dissociate(struct wl_listener *listener,
 										void *data) {
 	Client *c = wl_container_of(listener, c, dissociate);
-	wl_list_remove(&c->map.link);
-	wl_list_remove(&c->unmap.link);
+	if (!c)
+		return;
+	client_listener_remove(&c->map);
+	client_listener_remove(&c->unmap);
+	client_listener_remove(&c->commmitx11);
+	client_listener_remove(&c->set_geometry);
 	c->xwl_root_buffer = NULL;
 	c->xwl_clip_active = false;
 }
@@ -5308,9 +5444,10 @@ void handle_xwayland_surface_dissociate(struct wl_listener *listener,
 void handle_xwayland_surface_set_hints(struct wl_listener *listener,
 									   void *data) {
 	Client *c = wl_container_of(listener, c, set_hints);
+	if (!c || !c->surface.xwayland || !c->surface.xwayland->hints)
+		return;
 	struct wlr_surface *surface = client_surface(c);
-	if (c == client_focus_top(server.selected_monitor) || !c ||
-		!c->surface.xwayland->hints)
+	if (c == client_focus_top(server.selected_monitor))
 		return;
 
 	c->isurgent = xcb_icccm_wm_hints_get_urgency(c->surface.xwayland->hints);
@@ -5322,6 +5459,9 @@ void handle_xwayland_surface_set_hints(struct wl_listener *listener,
 
 void handle_xwayland_ready(struct wl_listener *listener, void *data) {
 	struct wlr_xcursor *xcursor;
+
+	if (!server.xwayland)
+		return;
 
 	mango_publish_xwayland_display();
 
@@ -5338,23 +5478,28 @@ void handle_xwayland_ready(struct wl_listener *listener, void *data) {
 			? server.selected_monitor->wlr_output->scale
 			: 1.f;
 	if ((xcursor = wlr_xcursor_manager_get_xcursor(server.cursor_manager,
-												   "default", cursor_scale))) {
+												   "default", cursor_scale)) &&
+		xcursor->images && xcursor->images[0]) {
 		struct wlr_xcursor_image *image = xcursor->images[0];
 		struct wlr_buffer *buffer = wlr_xcursor_image_get_buffer(image);
-		wlr_xwayland_set_cursor(server.xwayland, buffer,
-								xcursor->images[0]->hotspot_x,
-								xcursor->images[0]->hotspot_y);
+		if (buffer) {
+			wlr_xwayland_set_cursor(server.xwayland, buffer, image->hotspot_x,
+									image->hotspot_y);
+		}
 	}
 
 	/* xwayland can't auto sync the keymap, so we do it manually
 	  and we need to wait the xwayland completely inited
 	 */
-	wl_event_source_timer_update(server.sync_keymap, 500);
+	if (server.sync_keymap)
+		wl_event_source_timer_update(server.sync_keymap, 500);
 }
 
 void handle_xwayland_surface_set_geometry(struct wl_listener *listener,
 										  void *data) {
 	Client *c = wl_container_of(listener, c, set_geometry);
+	if (!c || !c->surface.xwayland || !c->scene)
+		return;
 	struct wlr_box geo = {
 		.x = c->surface.xwayland->x,
 		.y = c->surface.xwayland->y,

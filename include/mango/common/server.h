@@ -244,6 +244,7 @@ struct MangoServer {
 	struct wl_event_source *sync_keymap;
 	struct wl_listener new_xwayland_surface_listener;
 	struct wl_listener xwayland_ready_listener;
+	struct wl_listener xwayland_destroy_listener;
 #endif
 };
 

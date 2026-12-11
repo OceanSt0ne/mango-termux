@@ -58,7 +58,7 @@ static void xwayland_primary_watch(void) {
 							 xwayland_primary_ready, NULL);
 }
 
-static void xwayland_primary_close(void) {
+void xwayland_primary_close(void) {
 	xwayland_primary_unwatch();
 	if (conn) {
 		xcb_disconnect(conn);

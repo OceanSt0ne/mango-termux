@@ -454,8 +454,8 @@ int32_t focus_last(const Arg *arg) {
 	uint32_t target = 0;
 
 	wl_list_for_each(c, &server.focus_stack, flink) {
-		if (c->iskilling || c->isminimized || c->isunglobal ||
-			!client_surface(c)->mapped || client_is_unmanaged(c) ||
+		if (!c || c->iskilling || c->isminimized || c->isunglobal ||
+			!client_surface_mapped(c) || client_is_unmanaged(c) ||
 			client_is_x11_popup(c))
 			continue;
 
@@ -476,7 +476,7 @@ int32_t focus_last(const Arg *arg) {
 		}
 	}
 
-	if (!tc || !client_surface(tc)->mapped)
+	if (!tc || !client_surface_mapped(tc))
 		return 0;
 
 	if ((int32_t)tc->tags > 0) {
@@ -2422,7 +2422,7 @@ void set_overview(const Arg *arg, bool enter, Monitor *m) {
 				continue;
 			if (client_is_unmanaged(c) || client_is_x11_popup(c) ||
 				c->isunglobal || c->isminimized || (c->tags & TAG0_MASK) ||
-				!client_surface(c)->mapped ||
+				!client_surface_mapped(c) ||
 				!overview_client_on_current_tags(c, only_current, current_tags))
 				continue;
 			c->animation.overining = true;
@@ -2443,7 +2443,7 @@ void set_overview(const Arg *arg, bool enter, Monitor *m) {
 		wl_list_for_each(c, &server.clients, link) {
 			if (c && c->mon == m && !c->iskilling && !client_is_unmanaged(c) &&
 				!c->isunglobal && !c->isminimized && !client_is_x11_popup(c) &&
-				client_surface(c)->mapped && !(c->tags & TAG0_MASK)) {
+				client_surface_mapped(c) && !(c->tags & TAG0_MASK)) {
 				overview_restore(c, &(Arg){.ui = target});
 			}
 		}

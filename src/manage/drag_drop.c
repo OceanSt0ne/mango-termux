@@ -344,8 +344,8 @@ bool client_drag_card_active(const Client *c) {
 }
 
 bool client_drag_card_begin(Client *c, const struct wlr_box *geometry) {
-	if (!c || !geometry || c->drag_card_tree || !client_surface(c) ||
-		!client_surface(c)->mapped || !server.layers[LyrOverlay]) {
+	if (!c || !geometry || c->drag_card_tree ||
+		!client_surface_mapped(c) || !server.layers[LyrOverlay]) {
 		return false;
 	}
 

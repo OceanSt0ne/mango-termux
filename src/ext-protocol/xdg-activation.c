@@ -69,8 +69,10 @@ void handle_xdg_activation_request_activate(struct wl_listener *listener,
 		 * but leave the focused window alone */
 		if (c == client_focus_top(server.selected_monitor))
 			return;
+		if (!c)
+			return;
 		c->isurgent = 1;
-		if (client_surface(c)->mapped)
+		if (client_surface_mapped(c))
 			client_update_border_color(c);
 		printstatus(IPC_WATCH_ARRANGGE);
 	}

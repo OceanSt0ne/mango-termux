@@ -234,8 +234,10 @@ void switcher_tile_create(struct switcher_tile *tile, Client *c) {
 	tile->frame = wlr_scene_rect_create(tile->tree, 1, 1, config.bordercolor);
 	tile->content = wlr_scene_tree_create(tile->tree);
 	wlr_scene_node_set_position(&tile->content->node, SW_PAD, SW_PAD);
-	wlr_surface_for_each_surface(client_surface(c), switcher_tile_add_surface,
-								 tile);
+	struct wlr_surface *surface = client_surface(c);
+	if (surface)
+		wlr_surface_for_each_surface(surface, switcher_tile_add_surface,
+									 tile);
 	switcher_tile_layout(tile);
 }
 
@@ -359,7 +361,7 @@ void switcher_remove_client(Client *c) {
 
 static bool switcher_client_eligible(Client *c) {
 	return c && c->mon && !c->iskilling && !c->isminimized && !c->isunglobal &&
-		   client_surface(c) && client_surface(c)->mapped &&
+		   client_surface(c) && client_surface_mapped(c) &&
 		   !client_is_unmanaged(c) && !client_is_x11_popup(c);
 }
 
@@ -530,6 +532,11 @@ void switcher_content_size(Client *c, float *w, float *h) {
 #ifdef XWAYLAND
 	if (client_is_x11(c)) {
 		struct wlr_surface *s = client_surface(c);
+		if (!s) {
+			*w = 0;
+			*h = 0;
+			return;
+		}
 		*w = s->current.width;
 		*h = s->current.height;
 		return;
