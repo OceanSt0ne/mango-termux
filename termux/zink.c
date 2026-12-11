@@ -107,8 +107,19 @@ static void zink_env_apply(void) {
 
 static EGLImageKHR zink_ahb_egl_image(struct wlr_buffer *wlr_buffer) {
 	struct wlr_dmabuf_attributes dmabuf = {0};
-	if (!termux_ahb_buffer_get_dmabuf(wlr_buffer, &dmabuf)) {
+	if (!wlr_buffer ||
+			!termux_ahb_buffer_get_dmabuf(wlr_buffer, &dmabuf)) {
 		return EGL_NO_IMAGE_KHR;
+	}
+	if (dmabuf.width <= 0 || dmabuf.height <= 0 ||
+			dmabuf.n_planes <= 0 ||
+			dmabuf.n_planes > WLR_DMABUF_MAX_PLANES) {
+		return EGL_NO_IMAGE_KHR;
+	}
+	for (int i = 0; i < dmabuf.n_planes; i++) {
+		if (dmabuf.fd[i] < 0 || dmabuf.stride[i] == 0) {
+			return EGL_NO_IMAGE_KHR;
+		}
 	}
 	if (zink_display == EGL_NO_DISPLAY || zink_create_image == NULL) {
 		return EGL_NO_IMAGE_KHR;

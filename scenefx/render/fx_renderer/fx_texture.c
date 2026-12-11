@@ -355,6 +355,10 @@ static struct wlr_texture *fx_texture_from_dmabuf(
 		struct wlr_dmabuf_attributes *attribs) {
 	struct fx_renderer *renderer = fx_get_renderer(wlr_renderer);
 
+	if (!attribs || attribs->width <= 0 || attribs->height <= 0) {
+		return NULL;
+	}
+
 	if (!renderer->procs.glEGLImageTargetTexture2DOES) {
 		return NULL;
 	}

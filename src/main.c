@@ -27,6 +27,7 @@
 #include "mango/layout/arrange.h"
 #include "mango/manage/misc.h"
 #include "mango/manage/monitor.h"
+#include "mango/manage/xwayland_primary.h"
 #include "wlr/util/box.h"
 #include <fcntl.h>
 #include <getopt.h>
@@ -239,12 +240,67 @@ void cleanup_listeners(void) {
 		wl_list_remove(&server.drm_lease_request_listener.link);
 	}
 #ifdef XWAYLAND
-	if (server.xwayland) {
+	if (server.new_xwayland_surface_listener.link.prev &&
+		server.new_xwayland_surface_listener.link.next &&
+		server.new_xwayland_surface_listener.link.prev !=
+			&server.new_xwayland_surface_listener.link) {
 		wl_list_remove(&server.new_xwayland_surface_listener.link);
+		wl_list_init(&server.new_xwayland_surface_listener.link);
+	}
+	if (server.xwayland_ready_listener.link.prev &&
+		server.xwayland_ready_listener.link.next &&
+		server.xwayland_ready_listener.link.prev !=
+			&server.xwayland_ready_listener.link) {
 		wl_list_remove(&server.xwayland_ready_listener.link);
+		wl_list_init(&server.xwayland_ready_listener.link);
+	}
+	if (server.xwayland_destroy_listener.link.prev &&
+		server.xwayland_destroy_listener.link.next &&
+		server.xwayland_destroy_listener.link.prev !=
+			&server.xwayland_destroy_listener.link) {
+		wl_list_remove(&server.xwayland_destroy_listener.link);
+		wl_list_init(&server.xwayland_destroy_listener.link);
 	}
 #endif
 }
+
+#ifdef XWAYLAND
+static void handle_xwayland_destroy(struct wl_listener *listener, void *data) {
+	(void)listener;
+	(void)data;
+
+	if (server.xwayland_ready_listener.link.prev &&
+		server.xwayland_ready_listener.link.next &&
+		server.xwayland_ready_listener.link.prev !=
+			&server.xwayland_ready_listener.link) {
+		wl_list_remove(&server.xwayland_ready_listener.link);
+	}
+	wl_list_init(&server.xwayland_ready_listener.link);
+
+	if (server.new_xwayland_surface_listener.link.prev &&
+		server.new_xwayland_surface_listener.link.next &&
+		server.new_xwayland_surface_listener.link.prev !=
+			&server.new_xwayland_surface_listener.link) {
+		wl_list_remove(&server.new_xwayland_surface_listener.link);
+	}
+	wl_list_init(&server.new_xwayland_surface_listener.link);
+
+	if (server.xwayland_destroy_listener.link.prev &&
+		server.xwayland_destroy_listener.link.next &&
+		server.xwayland_destroy_listener.link.prev !=
+			&server.xwayland_destroy_listener.link) {
+		wl_list_remove(&server.xwayland_destroy_listener.link);
+	}
+	wl_list_init(&server.xwayland_destroy_listener.link);
+
+	if (server.sync_keymap) {
+		wl_event_source_timer_update(server.sync_keymap, 0);
+	}
+
+	xwayland_primary_close();
+	server.xwayland = NULL;
+}
+#endif
 
 #ifdef XWAYLAND
 void mango_publish_xwayland_display(void) {
@@ -254,13 +310,28 @@ void mango_publish_xwayland_display(void) {
 	if (!runtime || runtime[0] == '\0')
 		return;
 	char path[PATH_MAX];
-	snprintf(path, sizeof(path), "%s/mango-xwayland-display", runtime);
-	FILE *f = fopen(path, "w");
-	if (!f)
+	int len = snprintf(path, sizeof(path), "%s/mango-xwayland-display",
+					   runtime);
+	if (len < 0 || (size_t)len >= sizeof(path))
 		return;
-	fprintf(f, "%s\n", server.xwayland->display_name);
+	int fd = open(path,
+				  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return;
+	if (fchmod(fd, 0600) != 0) {
+		close(fd);
+		return;
+	}
+	FILE *f = fdopen(fd, "w");
+	if (!f) {
+		close(fd);
+		return;
+	}
+	if (fprintf(f, "%s\n", server.xwayland->display_name) < 0) {
+		fclose(f);
+		return;
+	}
 	fclose(f);
-	chmod(path, 0600);
 }
 #endif
 
@@ -280,8 +351,10 @@ void cleanup(void) {
 		snprintf(path, sizeof(path), "%s/mango-xwayland-display", runtime);
 		unlink(path);
 	}
-	wlr_xwayland_destroy(server.xwayland);
-	server.xwayland = NULL;
+	if (server.xwayland) {
+		wlr_xwayland_destroy(server.xwayland);
+		server.xwayland = NULL;
+	}
 #endif
 
 	wl_display_destroy_clients(server.display);
@@ -1222,6 +1295,9 @@ void setup(void) {
 					  &server.xwayland_ready_listener);
 		wl_signal_add(&server.xwayland->events.new_surface,
 					  &server.new_xwayland_surface_listener);
+		server.xwayland_destroy_listener.notify = handle_xwayland_destroy;
+		wl_signal_add(&server.xwayland->events.destroy,
+					  &server.xwayland_destroy_listener);
 
 		setenv("DISPLAY", server.xwayland->display_name, 1);
 		mango_publish_xwayland_display();

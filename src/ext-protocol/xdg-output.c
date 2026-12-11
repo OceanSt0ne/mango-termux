@@ -53,11 +53,19 @@ void xdg_output_get_values(struct MangoXDGOutput *output, int32_t *lx,
 
 	// Gets the physical resolution after rotation, without scaling.
 	wlr_output_transformed_resolution(output->wlr_output, &tw, &th);
+	if (tw < 1)
+		tw = 1;
+	if (th < 1)
+		th = 1;
 
 	// Wayland apps should use the logical resolution, i.e. the scaled
 	// width/height.
 	int32_t w = (int32_t)roundf(tw / scale);
 	int32_t h = (int32_t)roundf(th / scale);
+	if (w < 1)
+		w = 1;
+	if (h < 1)
+		h = 1;
 
 	// Logical resolution/coordinates used by scaled Wayland apps, matching the
 	// original wlroots implementation.
