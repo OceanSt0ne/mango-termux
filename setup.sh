@@ -1079,16 +1079,35 @@ cleanup_legacy_commands() {
   rm -f "$PREFIX/bin/mango-integrate.stamp" 2>/dev/null || true
 }
 
+install_session_audio_helper() {
+  local src="$self_dir/termux-compat/session-audio.sh"
+  [[ -f "$src" ]] || return 0
+  mkdir -p "$private_dir" || return 0
+  install -m 0644 "$src" "$private_dir/session-audio.sh" 2>/dev/null || {
+    warn "could not install session-audio.sh; audio may be unmanaged"
+    return 0
+  }
+}
+
+setup_cava_mpd() {
+  local script="$self_dir/termux-compat/setup-cava-mpd.sh"
+  [[ -x "$script" ]] || return 0
+  bash "$script" --quiet || warn "cava/mpd integration had issues; continuing"
+  return 0
+}
+
 apply_integrations() {
   info ""
   info "==> Applying desktop integrations"
   cleanup_legacy_commands || true
   restore_terminal_desktops || true
+  install_session_audio_helper || true
   if [[ "$install_integrations" == 1 ]]; then
     install_firefox_wrapper || true
     patch_firefox_desktops || true
     create_terminal_configs || true
     ensure_terminal_env || true
+    setup_cava_mpd || true
   fi
   if [[ "$install_noctalia" == 1 && -x "$PREFIX/bin/noctalia" ]]; then
     ensure_noctalia_autostart || true

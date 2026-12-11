@@ -109,6 +109,19 @@ else
   info "==> Skipping setup.sh (--no-deps); rerun: bash setup.sh"
 fi
 
+# Keep the cava/mpd integration and the session audio helper installed even
+# when setup.sh is skipped or its integration stage is disabled.
+if [[ -x ./termux-compat/setup-cava-mpd.sh ]]; then
+  bash ./termux-compat/setup-cava-mpd.sh --quiet || \
+    warn "cava/mpd setup had issues; continuing"
+fi
+if [[ -f ./termux-compat/session-audio.sh ]]; then
+  mkdir -p "$PREFIX/libexec/mango-termux" 2>/dev/null || true
+  install -m 0644 ./termux-compat/session-audio.sh \
+    "$PREFIX/libexec/mango-termux/session-audio.sh" 2>/dev/null || \
+    warn "could not install session-audio.sh; audio may be unmanaged"
+fi
+
 info ""
 info "Update complete."
 info "Start the session with:"

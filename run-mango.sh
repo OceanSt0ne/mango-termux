@@ -539,20 +539,26 @@ priv_bin="$prefix/lib/mango-termux/mango"
 
 # Xwayland on Android: DRI3/DRM ioctls can abort the X socket with
 # "fatal IO error 25" when an X11 GL client probes the patched KGSL server.
-# Default to a stable no-glamor server with indirect GLX and DRI3 disabled for
+# Default to a stable no-glamor server with direct GLX and DRI3 disabled for
 # clients. Set MANGO_XWAYLAND_GLAMOR=1 to opt back into the DRI3 server.
 xwayland_glamor="${MANGO_XWAYLAND_GLAMOR:-0}"
 export MANGO_XWAYLAND_GLAMOR="$xwayland_glamor"
 if [[ "$xwayland_glamor" == "1" ]]; then
   unset XWAYLAND_NO_GLAMOR
   export LIBGL_DRI3_DISABLE=0
+  # A stale outer env must not force indirect GLX when glamor was requested.
+  export LIBGL_ALWAYS_INDIRECT=0
+  export MESA_GLX_FORCE_INDIRECT=0
   if [[ -z "${WLR_XWAYLAND:-}" && -x "$prefix/opt/xwayland-kgsl/bin/Xwayland" ]]; then
     export WLR_XWAYLAND="$prefix/opt/xwayland-kgsl/bin/Xwayland"
   fi
 else
   export XWAYLAND_NO_GLAMOR=1
-  : "${LIBGL_DRI3_DISABLE:=1}"
-  export LIBGL_DRI3_DISABLE
+  export LIBGL_DRI3_DISABLE=1
+  # Indirect GLX is disabled: it reproduces "X connection to :1 broken" on
+  # this KGSL stack. Direct GLX with DRI3 disabled is the stable path.
+  export LIBGL_ALWAYS_INDIRECT=0
+  export MESA_GLX_FORCE_INDIRECT=0
 
   xwayland_wrapper="$prefix/tmp/mango-xwayland"
   xwayland_real="${WLR_XWAYLAND:-}"
@@ -586,6 +592,12 @@ else
     fi
     export WLR_XWAYLAND="$xwayland_wrapper"
   fi
+fi
+
+# Opt-in software Vulkan WSI for X11 Vulkan clients (for example Godot games).
+# Leave unset by default: it would also slow native Wayland Vulkan clients.
+if [[ "${MANGO_XWAYLAND_SOFTWARE_WSI:-0}" == "1" ]]; then
+  export MESA_VK_WSI_DEBUG=sw
 fi
 
 # Pick the renderer before the binary: the Turnip path needs Termux Mesa
@@ -722,6 +734,23 @@ export WORDCRAFT_WAYLAND DECKCRAFT_WAYLAND
 export XDG_RUNTIME_DIR
 chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 
+# Load the optional audio helper (PulseAudio socket + monitor) when installed.
+# The helper is created in parallel; stay silent when it is absent.
+mango_audio_helper=""
+for candidate in \
+  "$script_dir/termux-compat/session-audio.sh" \
+  "$prefix/libexec/mango-termux/session-audio.sh"; do
+  if [[ -f "$candidate" ]]; then
+    # shellcheck disable=SC1090
+    source "$candidate" || true
+    mango_audio_helper="$candidate"
+    break
+  fi
+done
+if declare -F session_audio_init >/dev/null 2>&1; then
+  session_audio_init || true
+fi
+
 persist_session_env() {
   local dir="$prefix/tmp"
   local out="$dir/mango-session.env"
@@ -761,6 +790,9 @@ persist_session_env() {
     done &&
     for var in \
       DBUS_SESSION_BUS_ADDRESS \
+      PULSE_SERVER \
+      PULSE_RUNTIME_PATH \
+      MANGO_AUDIO_MONITOR \
       XCURSOR_THEME \
       XCURSOR_SIZE \
       MANGO_TERMUX_RENDERER \
@@ -788,6 +820,8 @@ persist_session_env() {
       MANGO_XWAYLAND_GLAMOR \
       XWAYLAND_NO_GLAMOR \
       LIBGL_DRI3_DISABLE \
+      LIBGL_ALWAYS_INDIRECT \
+      MESA_GLX_FORCE_INDIRECT \
       LANG \
       LC_ALL \
       LC_CTYPE; do
