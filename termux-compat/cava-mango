@@ -1,0 +1,19 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Run cava against the mpd FIFO when it exists, otherwise fall back to the
+# PulseAudio monitor config written by setup-cava-mpd.sh, and finally to cava's
+# own defaults. This is a one-shot wrapper; it never loops or restarts cava.
+set -euo pipefail
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME="${HOME:-/data/data/com.termux/files/home}"
+TMPDIR="${TMPDIR:-$PREFIX/tmp}"
+
+fifo="$TMPDIR/mpd.fifo"
+
+if [ -p "$fifo" ] || [ -e "$fifo" ]; then
+	exec cava -p "$HOME/.config/cava/config"
+fi
+if [ -f "$HOME/.config/cava/config.pulse" ]; then
+	exec cava -p "$HOME/.config/cava/config.pulse"
+fi
+exec cava
