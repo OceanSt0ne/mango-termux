@@ -60,6 +60,18 @@ bash setup.sh
 
 Запускайте из Termux. Используйте `bash setup.sh --yes` для неинтерактивной установки с настройками по умолчанию, или `bash setup.sh --no-deps`, чтобы пропустить установку пакетов.
 
+### Аудио: cava и mpd
+
+`mango-termux` запускает или переиспользует один экземпляр PulseAudio для сессии и экспортирует и сохраняет `PULSE_SERVER` и `PULSE_RUNTIME_PATH`, поэтому все аудиоклиенты используют один сервер.
+
+Чтобы связать `cava` с `mpd`, выполните:
+
+```bash
+bash termux-compat/setup-cava-mpd.sh
+```
+
+Идемпотентный скрипт записывает выходной FIFO `mpd` в `~/.config/mpd/mpd.conf` (`$PREFIX/tmp/mpd.fifo`), устанавливает для `cava` `method = fifo` в `~/.config/cava/config` и пишет запасной вариант PulseAudio в `~/.config/cava/config.pulse` (`method = pulse`, `source = auto`). Он также устанавливает обёртку `cava-mango`, которая использует FIFO, если он существует, иначе переключается на монитор Pulse. Запускайте скрипт повторно после изменения конфигурации `mpd` или `cava`; его можно запускать многократно.
+
 ## 3. Запуск и обновление
 
 Запустите сессию:
@@ -103,6 +115,16 @@ grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
 ```
 
 Ожидается строка `zink Vulkan ... Turnip`; `llvmpipe` не должен появляться на обычном пути Adreno.
+
+### Стабильность 3D и Xwayland (Godot, Blender)
+
+Вложенный сервер Xwayland на `:1` не имеет DRI3. Лаунчер держит Xwayland без glamor (`XWAYLAND_NO_GLAMOR=1`), отключает DRI3 через `LIBGL_DRI3_DISABLE=1` и фиксирует косвенный GLX выключенным (`LIBGL_ALWAYS_INDIRECT=0`, `MESA_GLX_FORCE_INDIRECT=0`). Эта конфигурация с прямым GLX — проверенный стабильный путь для Godot и Blender как клиентов X11: оба являются управляемыми клиентами, PID Xwayland остаётся стабильным, а ошибки `X connection to :1 broken` нет.
+
+Не включайте косвенный GLX (`LIBGL_ALWAYS_INDIRECT=1`/`MESA_GLX_FORCE_INDIRECT=1`). В тестах он воспроизводил разрыв соединения и убивал Xwayland с ошибкой `X connection to :1 broken`.
+
+Нативный Wayland сейчас непригоден для этой сборки Godot в Termux: она делает `dlopen` `libwayland-client.so.0`, а затем `libwayland-cursor.so.0`, которых нет (Termux поставляет неверсионированные `.so`), а их аналоги `.so.0` из glibc-rootfs несовместимы с bionic. Этот `blender-5.2` инициализирует только бэкенд X11 GHOST, поэтому `env -u DISPLAY` не даёт ему Wayland. Используйте здесь X11; нативный Wayland работает, только если сборка приложения его поддерживает и присутствуют версионированные клиентские библиотеки Wayland.
+
+Для Vulkan на X11 включите программный WSI-шим через `MANGO_XWAYLAND_SOFTWARE_WSI=1`, который задаёт `MESA_VK_WSI_DEBUG=sw`. Это повышает стабильность Vulkan на X11, но снижает производительность.
 
 ## 5. Нативная Noctalia
 
@@ -164,6 +186,8 @@ mango-termux --gpu-probe --check
 - llvmpipe или отсутствие эффектов: установите стек KGSL, проверьте `$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so`, затем выполните `mango-termux --restart`.
 - `Waiting for Termux:X11 to resize to full screen ...` не завершается: откройте Termux:X11 на весь экран и выполните `mango-termux --restart`.
 - Noctalia чёрная или прозрачная: проверьте кастомный форк wlroots-termux, маркер патченного `libEGL` (`mango-egl-kopper`) и `MESA_VK_WSI_DEBUG=sw` в `runtime.env`; затем `mango-termux --restart`.
+- `X connection to :1 broken`: убедитесь, что действуют значения лаунчера по умолчанию для прямого GLX (`XWAYLAND_NO_GLAMOR=1`, `LIBGL_DRI3_DISABLE=1`, `LIBGL_ALWAYS_INDIRECT=0`, `MESA_GLX_FORCE_INDIRECT=0`); не включайте косвенный GLX — он воспроизводит разрыв.
+- Нет полос cava: проверьте `pactl list short sinks`, повторно выполните `bash termux-compat/setup-cava-mpd.sh` и запускайте `cava-mango` вместо обычной `cava`.
 - Нет Turnip с поддержкой KGSL: выполните `termux-compat/build-arch-turnip.sh`, затем `bash setup.sh --from-profile`.
 - `Termux glibc loader not found`: `apt install glibc-repo && apt update && apt install glibc-runner`.
 
