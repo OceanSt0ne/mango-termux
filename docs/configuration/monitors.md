@@ -93,9 +93,10 @@ Android IME or the extra keys bar is shown or hidden, but only when its
 
 Mango polls the host root geometry while the session runs. Opening the
 keyboard shrinks the monitor's usable area and re-arranges windows above it;
-closing it restores the full area. The output mode is not changed for a
-shrink, so clients keep their buffers and the picture stays stable while the
-keyboard animates. No `monitor_rule` or restart is needed.
+floating windows that would end up under the keyboard are moved back into the
+visible area. Closing it restores the full area. The output mode is not
+changed for a shrink, so clients keep their buffers and the picture stays
+stable while the keyboard animates. No `monitor_rule` or restart is needed.
 
 ---
 

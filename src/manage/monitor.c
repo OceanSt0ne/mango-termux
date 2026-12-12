@@ -840,6 +840,41 @@ static void host_x11_clamp_area(Monitor *m, struct wlr_box *area) {
 	}
 }
 
+/*
+ * Pulls a floating window back into the visible area when the host hides part
+ * of the screen (Android IME or extra keys bar). Tiled windows are re-arranged
+ * from the clamped area, floating ones keep their own geometry.
+ */
+static void host_x11_keep_floating(Monitor *m, Client *c) {
+	struct host_x11_resize *watch = m->host_resize;
+	struct wlr_box area = m->m;
+
+	if (watch == NULL || !watch->valid ||
+		(watch->width >= m->wlr_output->width &&
+		 watch->height >= m->wlr_output->height)) {
+		return;
+	}
+
+	if (c->geom.width > area.width) {
+		c->geom.width = area.width;
+	}
+	if (c->geom.height > area.height) {
+		c->geom.height = area.height;
+	}
+	if (c->geom.x + c->geom.width > area.x + area.width) {
+		c->geom.x = area.x + area.width - c->geom.width;
+	}
+	if (c->geom.y + c->geom.height > area.y + area.height) {
+		c->geom.y = area.y + area.height - c->geom.height;
+	}
+	if (c->geom.x < area.x) {
+		c->geom.x = area.x;
+	}
+	if (c->geom.y < area.y) {
+		c->geom.y = area.y;
+	}
+}
+
 void handle_new_output(struct wl_listener *listener, void *data) {
 	struct wlr_output *wlr_output = data;
 	const ConfigMonitorRule *r;
@@ -1418,6 +1453,7 @@ void handle_output_layout_change(struct wl_listener *listener, void *data) {
 			if (c->isfloating && c->mon == m) {
 				c->geom.x += mon_pos_offsetx;
 				c->geom.y += mon_pos_offsety;
+				host_x11_keep_floating(m, c);
 				c->float_geom = c->geom;
 				if (VISIBLEON(c, m))
 					resize(c, c->geom, (ResizeOpts){.interact = 1});
