@@ -152,6 +152,28 @@ else
   prefix_warning=""
 fi
 
+# Termux:X11 shrinks its X screen while the Android IME or the extra keys bar
+# reserves space. Tell Mango the full display size so it can create the nested
+# output at that size once and then only shrink the usable area at runtime.
+detect_host_screen_size() {
+  local size width height
+  if [[ -n "${MANGO_HOST_SCREEN_WIDTH:-}" && -n "${MANGO_HOST_SCREEN_HEIGHT:-}" ]]; then
+    export MANGO_HOST_SCREEN_WIDTH MANGO_HOST_SCREEN_HEIGHT
+    return 0
+  fi
+  [[ -x /system/bin/wm ]] || return 0
+  size="$(/system/bin/wm size 2>/dev/null |
+    sed -n 's/.*Physical size: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' |
+    head -1)"
+  [[ -n "$size" ]] || return 0
+  width="${size%% *}"
+  height="${size##* }"
+  [[ "$width" -gt 0 && "$height" -gt 0 ]] || return 0
+  export MANGO_HOST_SCREEN_WIDTH="$width" MANGO_HOST_SCREEN_HEIGHT="$height"
+}
+
+detect_host_screen_size
+
 # Read-only GPU/renderer probe. It is also used by setup.sh and the Noctalia
 # installer, so it lives here instead of a separate mango-* command.
 run_gpu_probe() {

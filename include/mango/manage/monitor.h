@@ -15,6 +15,7 @@
 struct TagTabState;
 struct TagRatioState;
 struct wsov_state;
+struct host_x11_resize;
 
 #define INSIDEMON(A)                                                           \
 	(A->geom.x >= A->mon->m.x && A->geom.y >= A->mon->m.y &&                   \
@@ -44,6 +45,7 @@ struct Monitor {
 	struct wl_listener commit_lock_surface;
 	struct wlr_session_lock_surface_v1 *lock_surface;
 	struct wl_event_source *skip_frame_timeout;
+	struct host_x11_resize *host_resize; /* Follows host root window resizes. */
 	struct wlr_box m;		  /* monitor area, layout-relative */
 	struct wlr_box w;		  /* window area, layout-relative */
 	struct wl_list layers[4]; /* LayerSurface::link */

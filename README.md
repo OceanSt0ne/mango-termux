@@ -160,6 +160,13 @@ monitor_rule=name:X11-1,scale:1.5
 monitor_rule=name:X11-1,width:1920,height:1080,refresh:60,scale:1
 ```
 
+The output keeps tracking the host root window while the session runs. Mango
+creates the nested output at the full Android display size and, when
+Termux:X11's `Reseed` option is enabled, opening or closing the Android IME
+(or the extra keys bar) shrinks or grows the X screen. Mango then re-arranges
+windows into the visible area without changing the output mode, so clients do
+not rebuild output state while the keyboard animates.
+
 Reload with `Super+R` or restart with `mango-termux --restart`. Default keybindings include `Super+R` (reload), `Super+M` (quit), `Alt+Q` (close), `Alt+Return` (terminal), `Alt+F` (fullscreen), and `Super+Tab` (Workspace Overview). The default Workspace Overview binding is `bind=SUPER,Tab,toggleworkspaceoverview,all`; see [docs/window-management/overview.md](docs/window-management/overview.md).
 
 Validate or migrate a config with:
