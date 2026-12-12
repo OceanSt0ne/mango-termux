@@ -84,6 +84,21 @@ monitor_rule=name:HEADLESS-.*,width:1920,height:1080,refresh:60,x:1926,y:0,scale
 
 ---
 
+## Host Resizes (Termux:X11 IME)
+
+Inside Termux, the nested output starts at the full Android display size and
+then follows the host root window. Termux:X11 changes that size when the
+Android IME or the extra keys bar is shown or hidden, but only when its
+`Reseed` option is enabled; otherwise the keyboard simply covers the picture.
+
+Mango polls the host root geometry while the session runs. Opening the
+keyboard shrinks the monitor's usable area and re-arranges windows above it;
+closing it restores the full area. The output mode is not changed for a
+shrink, so clients keep their buffers and the picture stays stable while the
+keyboard animates. No `monitor_rule` or restart is needed.
+
+---
+
 ## Monitor Spec Format
 
 Several commands (`focusmon`, `tagmon`, `disable_monitor`, `enable_monitor`, `toggle_monitor`, `viewcrossmon`, `tagcrossmon`) accept a **monitor_spec** string to identify a monitor.
