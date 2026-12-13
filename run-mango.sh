@@ -614,9 +614,9 @@ fi
 export MANGO_TERMUX_RENDERER="$renderer"
 
 if [[ "$renderer" == "turnip" || "$renderer" == "zink" ]]; then
-  # The compositor itself uses Zink+Turnip, but Zink is a bad default for all
-  # child processes: GTK4/Ghostty renders incorrectly with a global zink
-  # override.  Give the session Mesa's native Freedreno/KGSL build instead.
+  # The compositor itself uses the private KGSL/Zink stack. Those private paths
+  # stay compositor-only: launched clients get stock Mesa with Zink on Turnip
+  # (see persist_session_env), which keeps GTK4/Ghostty off the KGSL driver.
   # termux/zink.c saves/restores these variables around mango's own renderer,
   # so mango still creates its Zink/Turnip context.
   mesa="$prefix/opt/mesa-kgsl"
@@ -751,7 +751,93 @@ if declare -F session_audio_init >/dev/null 2>&1; then
   session_audio_init || true
 fi
 
+# Prepare the per-session client runtime: stock-Mesa Wayland/Vulkan shims plus
+# PATH wrappers that steer GLX-only clients away from Zink GLX (it needs DRI3).
+prepare_client_runtime() {
+  rt="${XDG_RUNTIME_DIR:-$prefix/tmp}"
+  local compat="$rt/mango-wlcompat"
+  local bindir="$rt/mango-3d-bin"
+  local src name real wrapper
+
+  mkdir -p "$compat" "$bindir" 2>/dev/null || return 0
+  chmod 700 "$compat" "$bindir" 2>/dev/null || true
+
+  # Godot dlopens the versioned SONAMEs while Termux ships only the unversioned
+  # files; link the names used by dlopen to the real libraries.
+  for name in \
+    libwayland-client.so.0 \
+    libwayland-cursor.so.0 \
+    libwayland-egl.so.1 \
+    libdecor-0.so.0; do
+    src="$prefix/lib/${name%.so.*}.so"
+    [[ -e "$src" ]] || continue
+    ln -sfn "$src" "$compat/$name" 2>/dev/null || true
+  done
+
+  # Godot: Xwayland exposes no DRI3, so use native Wayland unless the caller
+  # already selected a display or rendering driver (or asked for headless).
+  if [[ -x "$prefix/bin/godot" ]]; then
+    real="$prefix/bin/godot"
+    if wrapper="$(mktemp "$bindir/.godot.XXXXXX" 2>/dev/null)"; then
+      if {
+        printf '#!%s/bin/bash\n' "$prefix" &&
+        printf 'real=%q\n' "$real" &&
+        printf '%s\n' \
+          'extra=()' \
+          'headless=0' \
+          'has_display=0' \
+          'has_render=0' \
+          'for arg in "$@"; do' \
+          '  case "$arg" in' \
+          '    --headless) headless=1 ;;' \
+          '    --display-driver|--display-driver=*) has_display=1 ;;' \
+          '    --rendering-driver|--rendering-driver=*) has_render=1 ;;' \
+          '  esac' \
+          'done' \
+          'if [ "$headless" -eq 0 ]; then' \
+          '  [ "$has_display" -eq 1 ] || extra+=(--display-driver wayland)' \
+          '  [ "$has_render" -eq 1 ] || extra+=(--rendering-driver opengl3)' \
+          'fi' \
+          'exec "$real" "${extra[@]}" "$@"'
+      } >"$wrapper" 2>/dev/null; then
+        mv -f "$wrapper" "$bindir/godot" 2>/dev/null || rm -f "$wrapper"
+        chmod 0755 "$bindir/godot" 2>/dev/null || true
+      else
+        rm -f "$wrapper"
+      fi
+    fi
+  fi
+
+  # Blender: Vulkan Turnip works on X11 with MESA_VK_WSI_DEBUG=sw, while Zink
+  # GLX cannot; keep explicit modes (-b/--background, --gpu-backend) untouched.
+  if [[ -x "$prefix/bin/blender-5.2" ]]; then
+    real="$prefix/bin/blender-5.2"
+    if wrapper="$(mktemp "$bindir/.blender-5.2.XXXXXX" 2>/dev/null)"; then
+      if {
+        printf '#!%s/bin/bash\n' "$prefix" &&
+        printf 'real=%q\n' "$real" &&
+        printf '%s\n' \
+          'extra=()' \
+          'skip=0' \
+          'for arg in "$@"; do' \
+          '  case "$arg" in' \
+          '    -b|--background|--gpu-backend|--gpu-backend=*) skip=1 ;;' \
+          '  esac' \
+          'done' \
+          '[ "$skip" -eq 1 ] || extra+=(--gpu-backend vulkan)' \
+          'exec "$real" "${extra[@]}" "$@"'
+      } >"$wrapper" 2>/dev/null; then
+        mv -f "$wrapper" "$bindir/blender-5.2" 2>/dev/null || rm -f "$wrapper"
+        chmod 0755 "$bindir/blender-5.2" 2>/dev/null || true
+      else
+        rm -f "$wrapper"
+      fi
+    fi
+  fi
+}
+
 persist_session_env() {
+  prepare_client_runtime
   local dir="$prefix/tmp"
   local out="$dir/mango-session.env"
   local tmp var
@@ -788,14 +874,6 @@ persist_session_env() {
       ELECTRON_OZONE_PLATFORM_HINT; do
       printf 'export %s=%q\n' "$var" "${!var:-}"
     done &&
-    # The compositor keeps its private KGSL/Zink Mesa stack; this session file
-    # instead gives launched clients stock Mesa with the software llvmpipe driver.
-    # The override is explicit because noctalia-exec keeps an inherited zink
-    # value, and no LIBGL/EGL path overrides may leak into the file: with DRI3
-    # disabled, bionic X11 GL clients would pick kgsl_dri and fail to create a
-    # GL context (Blender "Not freed memory blocks", Godot "X connection broken").
-    printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' swrast &&
-    printf 'export GALLIUM_DRIVER=%q\n' llvmpipe &&
     for var in \
       DBUS_SESSION_BUS_ADDRESS \
       PULSE_SERVER \
@@ -816,8 +894,6 @@ persist_session_env() {
       TU_DEBUG \
       MESA_VK_WSI_DEBUG \
       MESA_VK_WSI_PRESENT_MODE \
-      VK_DRIVER_FILES \
-      VK_ICD_FILENAMES \
       FD_KGSL_DMABUF \
       MANGO_XWAYLAND_GLAMOR \
       XWAYLAND_NO_GLAMOR \
@@ -830,7 +906,26 @@ persist_session_env() {
       if [[ -n "${!var:-}" ]]; then
         printf 'export %s=%q\n' "$var" "${!var}"
       fi
-    done
+    done &&
+    # Launched clients use stock Mesa: Zink on Turnip with software Vulkan WSI.
+    # Godot is routed to native Wayland and Blender to Vulkan because Zink GLX
+    # needs DRI3; the old swrast/llvmpipe pin is gone. This block lands last so
+    # no per-var loop value can overwrite it.
+    printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' zink &&
+    printf 'export GALLIUM_DRIVER=%q\n' zink &&
+    printf 'export LIBGL_ALWAYS_SOFTWARE=%q\n' 0 &&
+    printf 'export MESA_GL_VERSION_OVERRIDE=%q\n' 4.5 &&
+    printf 'export MESA_GLSL_VERSION_OVERRIDE=%q\n' 450 &&
+    printf 'export LIBGL_DRIVERS_PATH=%q\n' "$prefix/lib/dri" &&
+    printf 'export LD_LIBRARY_PATH=%q\n' "$rt/mango-wlcompat" &&
+    printf 'export MESA_VK_WSI_DEBUG=%q\n' sw &&
+    if [[ -f "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]]; then
+      printf 'export VK_DRIVER_FILES=%q\n' \
+        "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json" &&
+      printf 'export VK_ICD_FILENAMES=%q\n' \
+        "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    fi &&
+    printf 'export PATH=%q\n' "$rt/mango-3d-bin:$PATH"
   } >"$tmp" 2>/dev/null || {
     rm -f "$tmp"
     echo "warning: cannot write $out; skipping session env file." >&2
