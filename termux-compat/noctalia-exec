@@ -57,7 +57,7 @@ fi
 PREFIX=$prefix
 HOME=$home
 TMPDIR=$prefix/tmp
-PATH=$prefix/bin:/system/bin:/system/xbin
+PATH=${XDG_RUNTIME_DIR:-$prefix/tmp}/mango-3d-bin:$prefix/bin:/system/bin:/system/xbin
 SHELL=$prefix/bin/fish
 [[ -x $SHELL ]] || SHELL=$prefix/bin/bash
 
@@ -98,8 +98,7 @@ unset QML2_IMPORT_PATH QML_IMPORT_PATH QML_DISK_CACHE_PATH \
 	QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QSG_RHI_BACKEND \
 	QT_QUICK_BACKEND QT_LOGGING_RULES
 unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE \
-	MESA_DEBUG LIBGL_ALWAYS_SOFTWARE MESA_GL_VERSION_OVERRIDE \
-	vblank_mode ZINK_DEBUG
+	MESA_DEBUG vblank_mode ZINK_DEBUG
 unset NOCTALIA_ASSETS_DIR NOCTALIA_ROOTFS NOCTALIA_LOADER NOCTALIA_RPATH \
 	NOCTALIA_NATIVE_BIN NOCTALIA_EGL_DIR NOCTALIA_LIBGL_DRIVERS \
 	NOCTALIA_GBM_BACKENDS NOCTALIA_HAS_QT NOCTALIA_QML_CACHE \
@@ -123,14 +122,13 @@ XKB_DEFAULT_RULES=${XKB_DEFAULT_RULES:-evdev}
 XKB_DEFAULT_MODEL=${XKB_DEFAULT_MODEL:-pc105}
 export XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
 
-# A live session may pin bionic clients to stock Mesa software GL
-# (swrast/llvmpipe) because the nested Xwayland has no DRI3. Respect it
-# instead of re-applying the private KGSL driver, which cannot create an
-# X11 GL context here.
-client_software_gl=0
-if [[ ${MESA_LOADER_DRIVER_OVERRIDE:-} == swrast &&
-	${GALLIUM_DRIVER:-} == llvmpipe ]]; then
-	client_software_gl=1
+# A live session pins native clients to hardware Mesa Zink/Turnip (the
+# nested Xwayland has no DRI3, so Godot uses Wayland and Blender uses
+# Vulkan). Respect that pin instead of re-applying the private KGSL driver.
+client_hw_gl=0
+if [[ ${MESA_LOADER_DRIVER_OVERRIDE:-} == zink &&
+	${GALLIUM_DRIVER:-} == zink ]]; then
+	client_hw_gl=1
 fi
 
 # Rebuild the native Freedreno/KGSL (or stock Mesa) paths from real Termux
@@ -142,7 +140,7 @@ elif [[ -f $prefix/lib/dri/kgsl_dri.so ]]; then
 	kgsl=$prefix
 fi
 
-if [[ -n $kgsl && $client_software_gl == 0 ]]; then
+if [[ -n $kgsl && $client_hw_gl == 0 ]]; then
 	LD_LIBRARY_PATH=$kgsl/lib
 	LIBGL_DRIVERS_PATH=$kgsl/lib/dri
 	MESA_LOADER_DRIVER_OVERRIDE=kgsl
@@ -155,21 +153,30 @@ if [[ -n $kgsl && $client_software_gl == 0 ]]; then
 	fi
 fi
 
-icd=""
-for candidate in \
-	"$prefix/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
-	"$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json"; do
-	if [[ -f $candidate ]]; then
-		icd=$candidate
-		break
+if [[ $client_hw_gl == 1 ]]; then
+	LIBGL_DRIVERS_PATH=$prefix/lib/dri
+	export LIBGL_DRIVERS_PATH
+fi
+
+# The private ICD is only needed for the standalone KGSL path; with a live
+# Zink/Turnip session pin the session's stock ICD must reach clients untouched.
+if [[ $client_hw_gl == 0 ]]; then
+	icd=""
+	for candidate in \
+		"$prefix/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
+		"$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json"; do
+		if [[ -f $candidate ]]; then
+			icd=$candidate
+			break
+		fi
+	done
+	if [[ -n $icd ]]; then
+		VK_DRIVER_FILES=$icd
+		VK_ICD_FILENAMES=$icd
+		export VK_DRIVER_FILES VK_ICD_FILENAMES
+	else
+		unset VK_DRIVER_FILES VK_ICD_FILENAMES
 	fi
-done
-if [[ -n $icd ]]; then
-	VK_DRIVER_FILES=$icd
-	VK_ICD_FILENAMES=$icd
-	export VK_DRIVER_FILES VK_ICD_FILENAMES
-else
-	unset VK_DRIVER_FILES VK_ICD_FILENAMES
 fi
 
 egl=""
@@ -181,7 +188,7 @@ for candidate in \
 		break
 	fi
 done
-if [[ -n $egl && $client_software_gl == 0 ]]; then
+if [[ -n $egl && $client_hw_gl == 0 ]]; then
 	__EGL_VENDOR_LIBRARY_FILENAMES=$egl
 	export __EGL_VENDOR_LIBRARY_FILENAMES
 else
