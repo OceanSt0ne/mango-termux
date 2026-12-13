@@ -123,6 +123,16 @@ XKB_DEFAULT_RULES=${XKB_DEFAULT_RULES:-evdev}
 XKB_DEFAULT_MODEL=${XKB_DEFAULT_MODEL:-pc105}
 export XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
 
+# A live session may pin bionic clients to stock Mesa software GL
+# (swrast/llvmpipe) because the nested Xwayland has no DRI3. Respect it
+# instead of re-applying the private KGSL driver, which cannot create an
+# X11 GL context here.
+client_software_gl=0
+if [[ ${MESA_LOADER_DRIVER_OVERRIDE:-} == swrast &&
+	${GALLIUM_DRIVER:-} == llvmpipe ]]; then
+	client_software_gl=1
+fi
+
 # Rebuild the native Freedreno/KGSL (or stock Mesa) paths from real Termux
 # files only.  Rootfs and glibc-loader directories never pass this filter.
 kgsl=""
@@ -132,7 +142,7 @@ elif [[ -f $prefix/lib/dri/kgsl_dri.so ]]; then
 	kgsl=$prefix
 fi
 
-if [[ -n $kgsl ]]; then
+if [[ -n $kgsl && $client_software_gl == 0 ]]; then
 	LD_LIBRARY_PATH=$kgsl/lib
 	LIBGL_DRIVERS_PATH=$kgsl/lib/dri
 	MESA_LOADER_DRIVER_OVERRIDE=kgsl
@@ -171,7 +181,7 @@ for candidate in \
 		break
 	fi
 done
-if [[ -n $egl ]]; then
+if [[ -n $egl && $client_software_gl == 0 ]]; then
 	__EGL_VENDOR_LIBRARY_FILENAMES=$egl
 	export __EGL_VENDOR_LIBRARY_FILENAMES
 else

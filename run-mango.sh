@@ -788,6 +788,14 @@ persist_session_env() {
       ELECTRON_OZONE_PLATFORM_HINT; do
       printf 'export %s=%q\n' "$var" "${!var:-}"
     done &&
+    # The compositor keeps its private KGSL/Zink Mesa stack; this session file
+    # instead gives launched clients stock Mesa with the software llvmpipe driver.
+    # The override is explicit because noctalia-exec keeps an inherited zink
+    # value, and no LIBGL/EGL path overrides may leak into the file: with DRI3
+    # disabled, bionic X11 GL clients would pick kgsl_dri and fail to create a
+    # GL context (Blender "Not freed memory blocks", Godot "X connection broken").
+    printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' swrast &&
+    printf 'export GALLIUM_DRIVER=%q\n' llvmpipe &&
     for var in \
       DBUS_SESSION_BUS_ADDRESS \
       PULSE_SERVER \
@@ -805,15 +813,9 @@ persist_session_env() {
       WLR_SHM_8BIT_ONLY \
       WORDCRAFT_WAYLAND \
       DECKCRAFT_WAYLAND \
-      LD_LIBRARY_PATH \
-      LIBGL_DRIVERS_PATH \
-      GBM_BACKENDS_PATH \
-      MESA_LOADER_DRIVER_OVERRIDE \
-      GALLIUM_DRIVER \
       TU_DEBUG \
       MESA_VK_WSI_DEBUG \
       MESA_VK_WSI_PRESENT_MODE \
-      __EGL_VENDOR_LIBRARY_FILENAMES \
       VK_DRIVER_FILES \
       VK_ICD_FILENAMES \
       FD_KGSL_DMABUF \
