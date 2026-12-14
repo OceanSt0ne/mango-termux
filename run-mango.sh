@@ -71,6 +71,13 @@ case "$XDG_RUNTIME_DIR" in
   *) XDG_RUNTIME_DIR="$TMPDIR" ;;
 esac
 
+# Display owned by the outer Termux:X11 server. Never clean or reuse this one
+# for the nested Xwayland that mango starts.
+outer_x11_display="${MANGO_X11_DISPLAY:-${DISPLAY:-:0}}"
+outer_x11_num="${outer_x11_display#:}"
+outer_x11_num="${outer_x11_num%%.*}"
+reserved_x11_lock=""
+
 if [[ -x "$prefix/bin/fish" ]]; then
   native_shell="$prefix/bin/fish"
 elif [[ -x "$prefix/bin/bash" ]]; then
@@ -1015,6 +1022,9 @@ cleanup_stale_x11() {
     display="${lock_file##*/.X}"
     display="${display%-lock}"
     [[ "$display" =~ ^[0-9]+$ ]] || continue
+    # The outer host's lock lives in the Termux:X11 app sandbox, so absence of
+    # a lock here does not mean its socket is stale. Keep the outer display.
+    [[ "$display" == "$outer_x11_num" ]] && continue
 
     # Read PID from lock file
     pid="$(tr -d '\0 ' <"$lock_file" 2>/dev/null || true)"
@@ -1040,6 +1050,9 @@ cleanup_stale_x11() {
     display="${socket##*/X}"
     display="${display%_}"
     [[ "$display" =~ ^[0-9]+$ ]] || continue
+    # The outer host's lock lives in the Termux:X11 app sandbox, so absence of
+    # a lock here does not mean its socket is stale. Keep the outer display.
+    [[ "$display" == "$outer_x11_num" ]] && continue
     lock_file="$tmpdir/.X$display-lock"
     [[ -e "$lock_file" ]] && continue
     # No lock file - likely orphaned
@@ -1092,6 +1105,19 @@ kill_leftover_termux_x11() {
     sleep 0.1
   done
   kill -9 "$pid" 2>/dev/null || true
+}
+
+# Kill every leftover nested Xwayland (any display). The outer Termux:X11
+# host is a different binary (`termux-x11`/`termux-x11-extra`), so this does
+# not touch :0. A stale Xwayland on :0/:1 used to survive --restart.
+kill_stale_xwayland() {
+  local pat='(^|/)(Xwayland|Xwayland\.real)([[:space:]]|$)'
+  pkill -TERM -f "$pat" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    pgrep -f "$pat" >/dev/null 2>&1 || return 0
+    sleep 0.1
+  done
+  pkill -KILL -f "$pat" 2>/dev/null || true
 }
 
 cleanup_stale_wayland
@@ -1153,14 +1179,18 @@ if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
   pgrep -f "^/.*/mango" | grep -vE "^($$|$PPID)$" | xargs -r kill -TERM 2>/dev/null || true
   sleep 0.1
   pgrep -f "^/.*/mango" | grep -vE "^($$|$PPID)$" | xargs -r kill -KILL 2>/dev/null || true
+  # A relative argv (./build/mango) is missed above; match the exact process
+  # name instead. This never matches this bash script.
+  pkill -TERM -x mango 2>/dev/null || true
+  sleep 0.1
+  pkill -KILL -x mango 2>/dev/null || true
 
   # Kill leftover noctalia processes
   kill_leftover_noctalia || true
 
-  # Kill leftover Xwayland processes (display :2 and up, preserve :0 and :1 if alive)
-  pkill -TERM -f "Xwayland.*:([2-9]|[1-9][0-9]+)" 2>/dev/null || true
-  sleep 0.1
-  pkill -KILL -f "Xwayland.*:([2-9]|[1-9][0-9]+)" 2>/dev/null || true
+  # Kill leftover nested Xwayland processes on any display. The outer
+  # Termux:X11 host is a different binary and is left running.
+  kill_stale_xwayland || true
 
   # Kill leftover dbus-daemon from this session (if any)
   pkill -TERM -f "dbus-daemon.*session" 2>/dev/null || true
@@ -1177,7 +1207,7 @@ if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
   : >"$prefix/tmp/mango-session.log" 2>/dev/null || true
 fi
 
-display="${MANGO_X11_DISPLAY:-${DISPLAY:-:0}}"
+display="$outer_x11_display"
 export DISPLAY="$display"
 num="${display#:}"
 num="${num%%.*}"
@@ -1195,6 +1225,36 @@ if [[ -f "$lock" ]]; then
     rm -f "$lock" "$sock" 2>/dev/null || true
   fi
 fi
+
+# wlroots picks the nested Xwayland display by creating .X<d>-lock starting
+# at :0. The outer Termux:X11 server cannot create that lock from its app
+# sandbox, so reserve its display with a live PID (this script) to make
+# wlroots start the nested server directly on the next free display instead
+# of failing to bind @.../X0 and logging an error.
+reserve_outer_x11_lock() {
+  [[ "$backend" == "x11" ]] || return 0
+  [[ "$outer_x11_num" =~ ^[0-9]+$ ]] || return 0
+  local lock="$lockdir/.X${outer_x11_num}-lock" pid
+  if [[ -e "$lock" ]]; then
+    pid="$(tr -d '\0 ' <"$lock" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$lock" 2>/dev/null || true
+  fi
+  if ( umask 022; printf '%10d' "$$" >"$lock" ) 2>/dev/null; then
+    reserved_x11_lock="$lock"
+  else
+    echo "warning: could not reserve X display $outer_x11_display for Termux:X11" >&2
+  fi
+}
+release_outer_x11_lock() {
+  [[ -n "${reserved_x11_lock:-}" ]] || return 0
+  local pid
+  pid="$(tr -d '\0 ' <"$reserved_x11_lock" 2>/dev/null || true)"
+  [[ "$pid" == "$$" ]] && rm -f "$reserved_x11_lock" 2>/dev/null || true
+  reserved_x11_lock=""
+}
 
 # A real X11 handshake is the only reliable "is the server usable?" test
 # after the Termux app restarts: a socket may exist with no server behind it,
@@ -1354,6 +1414,8 @@ except:
 
   # Trackpad mode keeps 3D games from receiving absolute-position jumps.
   apply_termux_x11_input_prefs
+
+  reserve_outer_x11_lock
 else
   # Nested/headless modes keep the caller's DISPLAY/WAYLAND_DISPLAY.
   :
@@ -1403,7 +1465,7 @@ stream_mango_logs() {
   tail_pid=$!
 
   # Trap to clean up tail on exit/interrupt (use ${tail_pid:-} for set -u safety)
-  trap 'kill "${tail_pid:-}" 2>/dev/null; wait "${tail_pid:-}" 2>/dev/null; exit' INT TERM EXIT
+  trap 'kill "${tail_pid:-}" 2>/dev/null; wait "${tail_pid:-}" 2>/dev/null; release_outer_x11_lock; exit' INT TERM EXIT
 
   # Wait for mango to exit
   wait "$mango_pid"
@@ -1437,7 +1499,9 @@ if [[ "${MANGO_RESTART:-0}" == "1" ]]; then
 
   # Stream logs live (this will block until mango exits)
   stream_mango_logs "$LOG_FILE" "$mango_restart_pid"
-  exit $?
+  rc=$?
+  release_outer_x11_lock
+  exit $rc
 fi
 
 # Normal mode: fork mango and stream logs live
@@ -1457,4 +1521,6 @@ cmd activity start-activity --user 0 --activity-single-top -n com.termux.x11/.Ma
 
 # Stream logs live (this will block until mango exits)
 stream_mango_logs "$LOG_FILE" "$mango_pid"
-exit $?
+rc=$?
+release_outer_x11_lock
+exit $rc
