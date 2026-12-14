@@ -1382,9 +1382,11 @@ if [[ "$backend" == "x11" ]]; then
   resize_wait=0
   dims="" w=0 h=0
   while [ $resize_wait -lt 300 ]; do
-    # Try to query X server for screen dimensions
+    # Try to query X server for screen dimensions. A transient failure here
+    # (Termux:X11 still settling, no dimensions line yet) must not abort the
+    # restart under set -e; the loop simply retries.
     if command -v xdpyinfo >/dev/null 2>&1; then
-      dims=$(xdpyinfo -display "$display" 2>/dev/null | grep -E 'dimensions:' | head -1 | sed 's/.*dimensions:[[:space:]]*\([0-9]*\)x\([0-9]*\).*/\1 \2/')
+      dims=$(xdpyinfo -display "$display" 2>/dev/null | grep -E 'dimensions:' | head -1 | sed 's/.*dimensions:[[:space:]]*\([0-9]*\)x\([0-9]*\).*/\1 \2/') || true
     elif command -v python3 >/dev/null 2>&1; then
       # Use python Xlib if available, otherwise quick socket check
       dims=$(python3 -c "
