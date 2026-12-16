@@ -28,8 +28,10 @@
 #include <fcntl.h>
 #include <scenefx/render/fx_renderer/fx_renderer.h>
 #include <scenefx/types/wlr_scene.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
+#include <xcb/xcbext.h>
 #include <wlr/backend.h>
 #include <wlr/backend/headless.h>
 #include <wlr/backend/session.h>
@@ -672,23 +674,41 @@ static xcb_connection_t *host_x11_connect(void) {
 	const char *display =
 		server.host_x11_display[0] != '\0' ? server.host_x11_display : NULL;
 	xcb_connection_t *conn = xcb_connect(display, NULL);
-	if (xcb_connection_has_error(conn)) {
+	if (conn == NULL) {
+		return NULL;
+	}
+	if (xcb_connection_has_error(conn) || xcb_get_setup(conn) == NULL) {
 		xcb_disconnect(conn);
 		return NULL;
 	}
 	return conn;
 }
 
-static bool host_x11_root_size(xcb_connection_t *conn, uint16_t *width,
-							   uint16_t *height) {
-	xcb_screen_iterator_t screens =
-		xcb_setup_roots_iterator(xcb_get_setup(conn));
+static bool host_x11_root_window(xcb_connection_t *conn, xcb_window_t *root) {
+	if (conn == NULL || xcb_connection_has_error(conn)) {
+		return false;
+	}
+	const xcb_setup_t *setup = xcb_get_setup(conn);
+	if (setup == NULL) {
+		return false;
+	}
+	xcb_screen_iterator_t screens = xcb_setup_roots_iterator(setup);
 	if (screens.rem == 0) {
 		return false;
 	}
+	*root = screens.data->root;
+	return true;
+}
 
-	xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(
-		conn, xcb_get_geometry(conn, screens.data->root), NULL);
+static bool host_x11_root_size(xcb_connection_t *conn, uint16_t *width,
+							   uint16_t *height) {
+	xcb_window_t root;
+	if (!host_x11_root_window(conn, &root)) {
+		return false;
+	}
+
+	xcb_get_geometry_reply_t *geom =
+		xcb_get_geometry_reply(conn, xcb_get_geometry(conn, root), NULL);
 	if (geom == NULL) {
 		return false;
 	}
@@ -713,18 +733,20 @@ static bool x11_root_size(uint16_t *width, uint16_t *height) {
 	return ok;
 }
 
+#define HOST_X11_MAX_DIMENSION 8192
+
 /* Reads a dimension the launcher detected from the Android display. */
 static int32_t host_x11_dimension(const char *name) {
 	const char *value = getenv(name);
 	char *end = NULL;
 	long parsed;
 
-	if (value == NULL || value[0] == '\0') {
+	if (value == NULL || value[0] < '0' || value[0] > '9') {
 		return 0;
 	}
 	parsed = strtol(value, &end, 10);
 	if (end == value || *end != '\0' || parsed <= 0 ||
-		parsed > UINT16_MAX) {
+		parsed > HOST_X11_MAX_DIMENSION) {
 		return 0;
 	}
 	return (int32_t)parsed;
@@ -736,48 +758,123 @@ static int32_t host_x11_dimension(const char *name) {
  * nothing tells the nested output about it, so follow it by polling the root
  * geometry.
  *
- * Shrinking only clamps the usable monitor area: a new output mode would make
- * every client rebuild output-bound state (the zink stack in the Termux
- * runtime aborts on that while the IME animates). The output window itself is
- * only grown, so the part of the screen the host hides stays covered by the
- * IME and clients keep their mode.
+ * The output mode is seeded once at creation and never changed at runtime:
+ * changing it would make every client rebuild output-bound state (the zink
+ * stack in the Termux runtime aborts on that while the IME animates). The
+ * timer only clamps the usable monitor area to the host root and triggers a
+ * relayout when the root size changes. When the host grows back within the
+ * seeded mode, clearing the clamp restores the full area.
  */
 #define HOST_X11_RESIZE_INTERVAL_MS 100
 
 struct host_x11_resize {
 	Monitor *mon;
 	xcb_connection_t *conn;
+	xcb_window_t root;
+	bool root_valid;
+	xcb_get_geometry_cookie_t cookie;
+	bool pending;
 	struct wl_event_source *timer;
 	uint16_t width, height; /* Host root size, valid after the first poll. */
 	bool valid;
 };
 
+static void host_x11_resize_drop_connection(struct host_x11_resize *watch) {
+	if (watch->conn != NULL) {
+		xcb_disconnect(watch->conn);
+	}
+	watch->conn = NULL;
+	watch->root_valid = false;
+	watch->pending = false;
+}
+
+static bool host_x11_resize_connect(struct host_x11_resize *watch) {
+	if (watch->conn != NULL && !xcb_connection_has_error(watch->conn)) {
+		if (watch->root_valid) {
+			return true;
+		}
+		if (host_x11_root_window(watch->conn, &watch->root)) {
+			watch->root_valid = true;
+			return true;
+		}
+	}
+	if (watch->conn != NULL) {
+		host_x11_resize_drop_connection(watch);
+	}
+
+	xcb_connection_t *conn = host_x11_connect();
+	if (conn == NULL) {
+		return false;
+	}
+	xcb_window_t root;
+	if (!host_x11_root_window(conn, &root)) {
+		xcb_disconnect(conn);
+		return false;
+	}
+	watch->conn = conn;
+	watch->root = root;
+	watch->root_valid = true;
+	return true;
+}
+
 static int host_x11_resize_timeout(void *data) {
 	struct host_x11_resize *watch = data;
 	Monitor *m = watch->mon;
 	struct wlr_output *output = m->wlr_output;
-	uint16_t width, height;
 
-	if (output->enabled && host_x11_root_size(watch->conn, &width, &height) &&
-		(!watch->valid || width != watch->width || height != watch->height)) {
-		watch->width = width;
-		watch->height = height;
-		watch->valid = true;
+	if (!output->enabled || !host_x11_resize_connect(watch)) {
+		wl_event_source_timer_update(watch->timer,
+									 HOST_X11_RESIZE_INTERVAL_MS);
+		return 0;
+	}
 
-		/* Grow the output window only when the host area no longer fits it.
-		 * Shrinking is handled by host_x11_clamp_area(). */
-		if (width > output->width || height > output->height) {
-			wlr_output_state_set_custom_mode(
-				&m->pending, MAX(width, output->width),
-				MAX(height, output->height), 0);
-			if (!mango_output_commit(m)) {
-				wlr_output_state_finish(&m->pending);
-				wlr_output_state_init(&m->pending);
+	if (!watch->pending) {
+		watch->cookie = xcb_get_geometry(watch->conn, watch->root);
+		watch->pending = true;
+		xcb_flush(watch->conn);
+		if (xcb_connection_has_error(watch->conn)) {
+			host_x11_resize_drop_connection(watch);
+		}
+	} else {
+		xcb_flush(watch->conn);
+		if (xcb_connection_has_error(watch->conn)) {
+			host_x11_resize_drop_connection(watch);
+			wl_event_source_timer_update(watch->timer,
+										 HOST_X11_RESIZE_INTERVAL_MS);
+			return 0;
+		}
+		xcb_get_geometry_reply_t *reply = NULL;
+		xcb_generic_error_t *err = NULL;
+		int status =
+			xcb_poll_for_reply(watch->conn, watch->cookie.sequence,
+							   (void **)&reply, &err);
+		if (status == 0) {
+			wl_event_source_timer_update(watch->timer,
+										 HOST_X11_RESIZE_INTERVAL_MS);
+			return 0;
+		}
+		watch->pending = false;
+
+		if (err != NULL || xcb_connection_has_error(watch->conn)) {
+			free(err);
+			free(reply);
+			host_x11_resize_drop_connection(watch);
+		} else if (reply != NULL) {
+			uint16_t width = reply->width;
+			uint16_t height = reply->height;
+			free(reply);
+
+			if (width > 0 && height > 0 &&
+				(!watch->valid || width != watch->width ||
+				 height != watch->height)) {
+				watch->width = width;
+				watch->height = height;
+				watch->valid = true;
+
+				handle_output_layout_change(NULL, NULL);
+				wlr_output_schedule_frame(output);
 			}
 		}
-
-		handle_output_layout_change(NULL, NULL);
-		wlr_output_schedule_frame(output);
 	}
 
 	wl_event_source_timer_update(watch->timer, HOST_X11_RESIZE_INTERVAL_MS);
@@ -794,17 +891,20 @@ static void host_x11_resize_start(Monitor *m) {
 
 	watch = ecalloc(1, sizeof(*watch));
 	watch->mon = m;
-	watch->conn = host_x11_connect();
-	if (watch->conn == NULL) {
+	if (!host_x11_resize_connect(watch)) {
 		free(watch);
 		return;
+	}
+	if (host_x11_root_size(watch->conn, &watch->width, &watch->height) &&
+		watch->width > 0 && watch->height > 0) {
+		watch->valid = true;
 	}
 
 	loop = wl_display_get_event_loop(server.display);
 	watch->timer =
 		wl_event_loop_add_timer(loop, host_x11_resize_timeout, watch);
 	if (watch->timer == NULL) {
-		xcb_disconnect(watch->conn);
+		host_x11_resize_drop_connection(watch);
 		free(watch);
 		return;
 	}
@@ -821,7 +921,7 @@ static void host_x11_resize_destroy(struct host_x11_resize *watch) {
 	if (watch->timer != NULL) {
 		wl_event_source_remove(watch->timer);
 	}
-	xcb_disconnect(watch->conn);
+	host_x11_resize_drop_connection(watch);
 	free(watch);
 }
 
@@ -829,14 +929,17 @@ static void host_x11_resize_destroy(struct host_x11_resize *watch) {
 static void host_x11_clamp_area(Monitor *m, struct wlr_box *area) {
 	struct host_x11_resize *watch = m->host_resize;
 
-	if (watch == NULL || !watch->valid) {
+	if (watch == NULL || !watch->valid || watch->width == 0 ||
+		watch->height == 0 || area->width <= 0 || area->height <= 0) {
 		return;
 	}
-	if (area->width > watch->width) {
-		area->width = watch->width;
+	int32_t max_width = (int32_t)watch->width - area->x;
+	int32_t max_height = (int32_t)watch->height - area->y;
+	if (max_width > 0 && area->width > max_width) {
+		area->width = max_width;
 	}
-	if (area->height > watch->height) {
-		area->height = watch->height;
+	if (max_height > 0 && area->height > max_height) {
+		area->height = max_height;
 	}
 }
 
@@ -849,7 +952,11 @@ static void host_x11_keep_floating(Monitor *m, Client *c) {
 	struct host_x11_resize *watch = m->host_resize;
 	struct wlr_box area = m->m;
 
-	if (watch == NULL || !watch->valid ||
+	if (c->isfullscreen) {
+		return;
+	}
+	if (watch == NULL || !watch->valid || watch->width == 0 ||
+		watch->height == 0 || area.width <= 0 || area.height <= 0 ||
 		(watch->width >= m->wlr_output->width &&
 		 watch->height >= m->wlr_output->height)) {
 		return;
@@ -860,6 +967,12 @@ static void host_x11_keep_floating(Monitor *m, Client *c) {
 	}
 	if (c->geom.height > area.height) {
 		c->geom.height = area.height;
+	}
+	if (c->geom.width < 1) {
+		c->geom.width = 1;
+	}
+	if (c->geom.height < 1) {
+		c->geom.height = 1;
 	}
 	if (c->geom.x + c->geom.width > area.x + area.width) {
 		c->geom.x = area.x + area.width - c->geom.width;
@@ -981,26 +1094,43 @@ void handle_new_output(struct wl_listener *listener, void *data) {
 			if (x11_root_size(&root_width, &root_height)) {
 				/* Start at the full display size when the launcher knows it:
 				 * the host X screen often starts smaller because the Android
-				 * IME or the extra keys bar reserves space. Growing later
-				 * would change the output mode for every client. */
+				 * IME or the extra keys bar reserves space. The output mode is
+				 * seeded here once and never changed at runtime. */
 				int32_t screen_width =
 					host_x11_dimension("MANGO_HOST_SCREEN_WIDTH");
 				int32_t screen_height =
 					host_x11_dimension("MANGO_HOST_SCREEN_HEIGHT");
-				if (root_width > root_height &&
-					screen_width < screen_height) {
-					int32_t swap = screen_width;
-					screen_width = screen_height;
-					screen_height = swap;
+				uint16_t target_width = root_width;
+				uint16_t target_height = root_height;
+				if (screen_width > 0 && screen_height > 0) {
+					bool root_landscape = root_width > root_height;
+					bool root_portrait = root_width < root_height;
+					bool screen_landscape = screen_width > screen_height;
+					bool screen_portrait = screen_width < screen_height;
+					if ((root_landscape && screen_portrait) ||
+						(root_portrait && screen_landscape)) {
+						int32_t swap = screen_width;
+						screen_width = screen_height;
+						screen_height = swap;
+					}
+					if (screen_width > 0 &&
+						(uint16_t)screen_width > target_width) {
+						target_width = (uint16_t)screen_width;
+					}
+					if (screen_height > 0 &&
+						(uint16_t)screen_height > target_height) {
+						target_height = (uint16_t)screen_height;
+					}
 				}
-				if (screen_width > root_width) {
-					root_width = screen_width;
+				if (target_width > 0 && target_height > 0) {
+					wlr_output_state_set_custom_mode(&pending, target_width,
+													 target_height, 0);
+					if (!wlr_output_test_state(wlr_output, &pending) &&
+						root_width > 0 && root_height > 0) {
+						wlr_output_state_set_custom_mode(
+							&pending, root_width, root_height, 0);
+					}
 				}
-				if (screen_height > root_height) {
-					root_height = screen_height;
-				}
-				wlr_output_state_set_custom_mode(&pending, root_width,
-												 root_height, 0);
 			}
 		} else {
 			struct wlr_output_state custom_test_mode;
@@ -1160,6 +1290,8 @@ void handle_new_output(struct wl_listener *listener, void *data) {
 		add_workspace_by_tag(i, m);
 	}
 
+	host_x11_resize_start(m);
+
 	handle_output_layout_change(NULL, NULL);
 
 	// Sets up the listeners.
@@ -1167,8 +1299,6 @@ void handle_new_output(struct wl_listener *listener, void *data) {
 	LISTEN(&wlr_output->events.destroy, &m->destroy, handle_output_destroy);
 	LISTEN(&wlr_output->events.request_state, &m->request_state,
 		   handle_output_request_state);
-
-	host_x11_resize_start(m);
 
 	printstatus(IPC_WATCH_ARRANGGE);
 }
