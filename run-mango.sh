@@ -53,7 +53,7 @@ script_dir="$(cd "$(dirname "$self_path")" && pwd)"
 wrapper_version() {
   local version="$MANGO_TERMUX_VERSION" source_version=""
   if [[ -r "$script_dir/meson.build" ]]; then
-    source_version="$(sed -n "s/^[[:space:]]*version[[:space:]]*:[[:space:]]*'\([^']*\)'.*/\1/p" "$script_dir/meson.build" | head -1)"
+    source_version="$(sed -n "s/^[[:space:]]*version[[:space:]]*:[[:space:]]*'\([^']*\)'.*/\1/p" "$script_dir/meson.build" | head -1 || true)"
     [[ -n "$source_version" ]] && version="$source_version"
   fi
   printf '%s\n' "$version"
@@ -156,20 +156,58 @@ fi
 # reserves space. Tell Mango the full display size so it can create the nested
 # output at that size once and then only shrink the usable area at runtime.
 detect_host_screen_size() {
-  local size width height
+  local output line rest width height size="" fallback=""
+  host_screen_size_warn=""
   if [[ -n "${MANGO_HOST_SCREEN_WIDTH:-}" && -n "${MANGO_HOST_SCREEN_HEIGHT:-}" ]]; then
-    export MANGO_HOST_SCREEN_WIDTH MANGO_HOST_SCREEN_HEIGHT
+    if [[ "$MANGO_HOST_SCREEN_WIDTH" =~ ^[0-9]+$ && "$MANGO_HOST_SCREEN_HEIGHT" =~ ^[0-9]+$ ]] &&
+       (( 10#$MANGO_HOST_SCREEN_WIDTH > 0 && 10#$MANGO_HOST_SCREEN_HEIGHT > 0 )); then
+      export MANGO_HOST_SCREEN_WIDTH MANGO_HOST_SCREEN_HEIGHT
+    fi
     return 0
   fi
   [[ -x /system/bin/wm ]] || return 0
-  size="$(/system/bin/wm size 2>/dev/null |
-    sed -n 's/.*Physical size: \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2/p' |
-    head -1)"
-  [[ -n "$size" ]] || return 0
-  width="${size%% *}"
-  height="${size##* }"
-  [[ "$width" -gt 0 && "$height" -gt 0 ]] || return 0
-  export MANGO_HOST_SCREEN_WIDTH="$width" MANGO_HOST_SCREEN_HEIGHT="$height"
+  # A missing or failing window service must never abort the launcher under
+  # set -euo pipefail; host screen detection is only an optimization.
+  output="$(timeout 3 /system/bin/wm size 2>/dev/null || true)"
+  while IFS= read -r line; do
+    case "$line" in
+      *"Override size:"*)
+        rest="${line#*Override size:}"
+        if [[ "$rest" =~ ^[[:space:]]*([0-9]+)x([0-9]+) ]]; then
+          width="${BASH_REMATCH[1]}"
+          height="${BASH_REMATCH[2]}"
+          if (( 10#$width > 0 && 10#$height > 0 )); then
+            size="$width $height"
+            break
+          fi
+        fi
+        ;;
+      *"Physical size:"*)
+        if [[ -z "$fallback" ]]; then
+          rest="${line#*Physical size:}"
+          if [[ "$rest" =~ ^[[:space:]]*([0-9]+)x([0-9]+) ]]; then
+            width="${BASH_REMATCH[1]}"
+            height="${BASH_REMATCH[2]}"
+            if (( 10#$width > 0 && 10#$height > 0 )); then
+              fallback="$width $height"
+            fi
+          fi
+        fi
+        ;;
+    esac
+  done <<<"$output"
+  size="${size:-$fallback}"
+  if [[ -n "$size" ]]; then
+    width="${size%% *}"
+    height="${size##* }"
+    if [[ "$width" =~ ^[0-9]+$ && "$height" =~ ^[0-9]+$ ]] &&
+       (( 10#$width > 0 && 10#$height > 0 )); then
+      export MANGO_HOST_SCREEN_WIDTH="$width" MANGO_HOST_SCREEN_HEIGHT="$height"
+      return 0
+    fi
+  fi
+  host_screen_size_warn=1
+  return 0
 }
 
 detect_host_screen_size
@@ -216,7 +254,7 @@ run_gpu_probe() {
   printf 'ICD: %s\n' "${icd:-<unset>}"
   local driver_kgsl=no lib
   if [[ -n $icd && -f $icd ]]; then
-    lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$icd" | head -1)"
+    lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$icd" | head -1 || true)"
     [[ $lib == /* ]] || lib="$(dirname "$icd")/$lib"
     printf 'ICD library: %s (%s)\n' "$lib" "$([[ -e $lib ]] && echo exists || echo MISSING)"
     if [[ -e $lib ]] && grep -aq '/dev/kgsl-3d0' "$lib" 2>/dev/null; then
@@ -258,9 +296,9 @@ run_gpu_probe() {
       ZINK_DESCRIPTORS="${ZINK_DESCRIPTORS:-lazy}" \
       LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-0}" \
       "$loader" --library-path "$rpath" "$rootfs/usr/bin/eglinfo" -B 2>&1 || true)"
-    renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL ES profile renderer:[[:space:]]*//p' | head -1)"
+    renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL ES profile renderer:[[:space:]]*//p' | head -1 || true)"
     if [[ -z $renderer ]]; then
-      renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL core profile renderer:[[:space:]]*//p' | head -1)"
+      renderer="$(printf '%s\n' "$out" | sed -n 's/^OpenGL core profile renderer:[[:space:]]*//p' | head -1 || true)"
     fi
   fi
   if [[ -z $renderer && -x "$rootfs/usr/bin/vulkaninfo" ]]; then
@@ -269,7 +307,7 @@ run_gpu_probe() {
       VK_ICD_FILENAMES="$icd" VK_DRIVER_FILES="$icd" \
       TU_DEBUG="${TU_DEBUG:-noconform}" \
       "$loader" --library-path "$rpath" "$rootfs/usr/bin/vulkaninfo" --summary 2>&1 || true)"
-    renderer="$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*deviceName[[:space:]]*=[[:space:]]*//p' | head -1)"
+    renderer="$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*deviceName[[:space:]]*=[[:space:]]*//p' | head -1 || true)"
     [[ -n $renderer ]] && renderer="Vulkan: $renderer"
   fi
 
@@ -504,6 +542,9 @@ done
 
 if [[ -n $prefix_warning ]]; then
   echo "warning: $prefix_warning" >&2
+fi
+if [[ -n "${host_screen_size_warn:-}" ]]; then
+  echo "warning: could not detect host screen size from 'wm size'; continuing without MANGO_HOST_SCREEN_WIDTH/HEIGHT" >&2
 fi
 
 # Noctalia and other launchers resolve $TERMINAL first.  Prefer the clean
@@ -876,7 +917,7 @@ refresh_session_display() {
   local i xd tmp
   for i in $(seq 1 30); do
     if [[ -s "$file" ]]; then
-      xd="$(tr -d '\r\n' <"$file" 2>/dev/null)"
+      xd="$(tr -d '\r\n' <"$file" 2>/dev/null || true)"
       [[ -n "$xd" ]] && break
     fi
     sleep 0.1
@@ -1009,7 +1050,7 @@ kill_leftover_termux_x11() {
   local pid
   pid="$(ps -eo pid=,args= 2>/dev/null |
     grep -E "(termux-x11|termux-x11-extra)[[:space:]]+${display}([[:space:]]|$)" |
-    awk '{print $1}' | head -1)"
+    awk '{print $1}' | head -1 || true)"
   [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
   kill "$pid" 2>/dev/null || true
   for _ in $(seq 1 20); do
@@ -1151,13 +1192,14 @@ apply_termux_x11_input_prefs() {
   [[ "$backend" == "x11" ]] || return 0
   command -v "$x11_preference_command" >/dev/null 2>&1 || return 0
   local prefs="${MANGO_X11_INPUT_PREFS-touchMode:1}"
+  [[ -n "$prefs" ]] || return 0
   # Reduce X11 display resolution to 1808x813 to reduce SHM swapchain pressure
   # on Termux:X11 (which uses SHM buffers instead of DRI3). Lower resolution
   # means smaller SHM buffers, faster copy, faster slot release.
   local res_prefs="displayResolutionMode:exact displayResolutionExact:1808x813"
-  [[ -n "$prefs" ]] && prefs="$prefs $res_prefs" || prefs="$res_prefs"
+  prefs="$prefs $res_prefs"
   # shellcheck disable=SC2086
-  if "$x11_preference_command" $prefs >/dev/null 2>&1; then
+  if timeout 3 "$x11_preference_command" $prefs >/dev/null 2>&1; then
     echo "Applied $MANGO_X11_CMD preferences: $prefs" >&2
   fi
   return 0
@@ -1249,7 +1291,7 @@ if [[ "$backend" == "x11" ]]; then
   while [ $resize_wait -lt 300 ]; do
     # Try to query X server for screen dimensions
     if command -v xdpyinfo >/dev/null 2>&1; then
-      dims=$(xdpyinfo -display "$display" 2>/dev/null | grep -E 'dimensions:' | head -1 | sed 's/.*dimensions:[[:space:]]*\([0-9]*\)x\([0-9]*\).*/\1 \2/')
+      dims="$(xdpyinfo -display "$display" 2>/dev/null | grep -E 'dimensions:' | head -1 | sed 's/.*dimensions:[[:space:]]*\([0-9]*\)x\([0-9]*\).*/\1 \2/' || true)"
     elif command -v python3 >/dev/null 2>&1; then
       # Use python Xlib if available, otherwise quick socket check
       dims=$(python3 -c "
@@ -1292,6 +1334,11 @@ elif [[ -x "$script_dir/build/mango" ]]; then
   bin="$script_dir/build/mango"
 else
   echo "mango binary not found; run: meson compile -C build" >&2
+  exit 1
+fi
+
+if [[ ! -x "$bin" ]] && ! command -v "$bin" >/dev/null 2>&1; then
+  echo "mango binary not found or not executable: $bin" >&2
   exit 1
 fi
 
