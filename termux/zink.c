@@ -2,6 +2,7 @@
 #include "termux/zink.h"
 
 #include "termux/ahb.h"
+#include "termux/gl_guard.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -290,6 +291,25 @@ struct wlr_renderer *termux_zink_renderer_create(void) {
 		wlr_log(WLR_ERROR, "Zink: FX renderer creation failed");
 		fx_renderer_set_buffer_egl_image_provider(NULL);
 		fx_renderer_set_buffer_dmabuf_provider(NULL);
+	} else if (termux_gl_renderer_is_software() &&
+			!termux_allow_software_renderer()) {
+		const char *gl_renderer =
+			(const char *)glGetString(GL_RENDERER);
+		wlr_log(WLR_ERROR,
+			"Zink: refusing software GL renderer \"%s\" (set %s=1 to allow)",
+			gl_renderer ? gl_renderer : "unknown",
+			"MANGO_TERMUX_ALLOW_SOFTWARE");
+		fx_renderer_set_buffer_egl_image_provider(NULL);
+		fx_renderer_set_buffer_dmabuf_provider(NULL);
+		wlr_renderer_destroy(renderer);
+		renderer = NULL;
+		/*
+		 * wlr_egl owned the display/context created above, so drop the
+		 * stale handles instead of reusing freed EGL state.
+		 */
+		zink_display = EGL_NO_DISPLAY;
+		zink_config = EGL_NO_CONFIG_KHR;
+		zink_create_image = NULL;
 	}
 
 out:
