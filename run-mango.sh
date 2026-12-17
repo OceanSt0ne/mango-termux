@@ -705,10 +705,12 @@ if [[ "$renderer" == "turnip" || "$renderer" == "zink" ]]; then
     export GALLIUM_DRIVER=kgsl
 
     # Keep hardware rendering on KGSL/Zink while avoiding X11 swapchain and
-    # cursor pathologies on Adreno: disable DRM modifiers negotiation (KGSL
-    # buffers do not expose useful modifiers) and software cursors so no
-    # extra cursor buffer competes for the 4-slot swapchain.
+    # cursor pathologies on Adreno: disable DRM modifiers negotiation and EGL
+    # modifier negotiation (KGSL buffers do not expose useful modifiers) and
+    # use software cursors so no extra cursor buffer competes for the 4-slot
+    # swapchain.
     export WLR_DRM_NO_MODIFIERS=1
+    export WLR_EGL_NO_MODIFIERS=1
     export WLR_NO_HARDWARE_CURSORS=1
 
     egl_vendor="$kgsl_root/share/glvnd/egl_vendor.d/50_mesa.json"
@@ -786,10 +788,13 @@ fi
 
 # Disable zwp_linux_dmabuf_v1 global in compositor to force clients (e.g. glibc Zink)
 # to use wl_shm for buffer sharing, while keeping compositor's own hardware rendering.
-export MANGO_NO_DMABUF=0
+# Default 0 keeps dmabuf enabled; callers may override to 1.
+: "${MANGO_NO_DMABUF:=0}"
 # Restrict wl_shm to 8-bit ARGB8888/XRGB8888 only to force Mesa EGL
 # to pick 8-bit configs (Config ID 26) instead of 10-bit (Config ID 1).
-export WLR_SHM_8BIT_ONLY=1
+# Default 1 restricts wl_shm to 8-bit; callers may override to 0.
+: "${WLR_SHM_8BIT_ONLY:=1}"
+export MANGO_NO_DMABUF WLR_SHM_8BIT_ONLY
 
 # ArtCraft (WordCraft/DeckCraft) default to X11 when DISPLAY is set, but the
 # nested Xwayland exposes no DRI3 and the freedreno Vulkan backend aborts on
