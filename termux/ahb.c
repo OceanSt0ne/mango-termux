@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "termux/ahb.h"
+#include "termux/gl_guard.h"
 
 #include <drm_fourcc.h>
 #include <EGL/egl.h>
@@ -420,6 +421,30 @@ static struct wlr_renderer *ahb_renderer_create_internal(void) {
 		wlr_log(WLR_ERROR, "AHB: FX renderer creation failed");
 		fx_renderer_set_buffer_egl_image_provider(NULL);
 		fx_renderer_set_buffer_dmabuf_provider(NULL);
+		return NULL;
+	}
+
+	if (termux_gl_renderer_is_software() &&
+			!termux_allow_software_renderer()) {
+		const char *gl_renderer =
+			(const char *)glGetString(GL_RENDERER);
+		wlr_log(WLR_ERROR,
+			"AHB: refusing software GL renderer \"%s\" (set %s=1 to allow)",
+			gl_renderer ? gl_renderer : "unknown",
+			"MANGO_TERMUX_ALLOW_SOFTWARE");
+		fx_renderer_set_buffer_egl_image_provider(NULL);
+		fx_renderer_set_buffer_dmabuf_provider(NULL);
+		wlr_renderer_destroy(renderer);
+		renderer = NULL;
+		/*
+		 * wlr_egl owned the display/context created above, so drop the
+		 * stale handles instead of reusing freed EGL state.
+		 */
+		egl_display = EGL_NO_DISPLAY;
+		egl_config = EGL_NO_CONFIG_KHR;
+		get_native_client_buffer = NULL;
+		create_image = NULL;
+		ahb_active = false;
 		return NULL;
 	}
 
