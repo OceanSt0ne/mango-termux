@@ -1453,6 +1453,15 @@ void handle_output_request_state(struct wl_listener *listener, void *data) {
 	const struct wlr_output_event_request_state *event = data;
 
 	if (event->state->committed == WLR_OUTPUT_STATE_MODE) {
+		/*
+		 * Termux:X11: the output mode is seeded once at creation and never
+		 * changed at runtime; host root resizes are handled by clamping in
+		 * host_x11_resize polling, not by a mode change (which rebuilds
+		 * output-bound state such as the zink swapchain while IME animates).
+		 */
+		if (wlr_output_is_x11(m->wlr_output)) {
+			return;
+		}
 
 		switch (event->state->mode_type) {
 		case WLR_OUTPUT_STATE_MODE_FIXED:
