@@ -4,14 +4,19 @@
 #
 # Noctalia itself runs from an Arch rootfs through the Termux glibc loader and
 # therefore needs __EGL_VENDOR_LIBRARY_DIRS, LIBGL_DRIVERS_PATH and
-# GBM_BACKENDS_PATH pointing inside that rootfs.  Those paths must never reach
-# native Termux applications: the rootfs libEGL_mesa.so.0 is a glibc build and
-# either fails to load or hijacks the native Mesa stack.  The launcher also
-# exposes the rootfs XDG data/config trees for its own assets.
+# GBM_BACKENDS_PATH pointing inside that rootfs.  Those paths, its private
+# Vulkan ICDs and runtime.env's NOCTALIA_* values must never reach native
+# Termux applications: the rootfs libEGL_mesa.so.0 is a glibc build and either
+# fails to load or hijacks the native Mesa stack.
+#
+# Native clients receive the unified Adreno/KGSL path instead: stock Bionic
+# Mesa Zink on Turnip, using only Bionic Vulkan ICD manifests (stock Termux
+# freedreno_icd.aarch64.json, falling back to the Bionic opt/mesa-kgsl copy).
+# Noctalia's glibc runtime.env ICD/vendor paths never leak into this environment.
 #
 # Noctalia launches every application through this wrapper, which rebuilds a
 # native environment and keeps only the values that belong to the live MangoWM
-# session (Wayland/X11 socket, D-Bus, native KGSL/Turnip overrides).
+# session (Wayland/X11 socket, D-Bus, native session env).
 #
 # Usage:
 #   noctalia-exec <command> [arguments...]
@@ -25,6 +30,145 @@ if (($# == 0)); then
 	exit 2
 fi
 
+# Shared native client HWA environment helper (side-effect free when sourced).
+helper="$prefix/libexec/mango-termux/client-env.sh"
+if [[ -r $helper && -f $helper ]]; then
+	# shellcheck disable=SC1090
+	. "$helper"
+fi
+
+# Minimal inline fallback when the installed helper is missing.  It still pins
+# clients to Bionic Zink/Turnip and never to llvmpipe or a private glibc stack.
+if ! declare -F mango_hwa_reset_stale_env >/dev/null 2>&1; then
+	mango_hwa_reset_stale_env() {
+		unset LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT \
+			MESA_GLX_FORCE_INDIRECT MESA_LOADER_DRIVER_OVERRIDE \
+			GALLIUM_DRIVER TU_DEBUG ZINK_DESCRIPTORS \
+			MESA_VK_WSI_DEBUG MESA_VK_WSI_PRESENT_MODE \
+			MESA_GL_VERSION_OVERRIDE MESA_GLSL_VERSION_OVERRIDE \
+			LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH \
+			VK_ICD_FILENAMES VK_DRIVER_FILES VK_ADD_DRIVER_FILES \
+			EGL_PLATFORM __EGL_VENDOR_LIBRARY_DIRS \
+			__EGL_VENDOR_LIBRARY_FILENAMES FD_KGSL_DMABUF
+		unset NOCTALIA_ROOTFS NOCTALIA_LOADER NOCTALIA_RPATH \
+			NOCTALIA_NATIVE_BIN NOCTALIA_ASSETS_DIR \
+			NOCTALIA_TERMUX_GLIBC_LIBS NOCTALIA_EGL_LIB \
+			NOCTALIA_EGL_MANIFEST NOCTALIA_DIRECT_LOADER \
+			NOCTALIA_EGL_DIR NOCTALIA_EGL_VENDOR_FILENAMES \
+			NOCTALIA_LIBGL_DRIVERS NOCTALIA_GBM_BACKENDS \
+			NOCTALIA_GPU_MODEL NOCTALIA_LOW_END_GPU NOCTALIA_KGSL \
+			NOCTALIA_DRIVER_KGSL NOCTALIA_HWA \
+			NOCTALIA_SOFTWARE_FALLBACK NOCTALIA_VULKAN_DIR \
+			NOCTALIA_VULKAN_FREEDRENO NOCTALIA_VULKAN_LVP \
+			NOCTALIA_HAS_QT NOCTALIA_QML_CACHE NOCTALIA_QML_IMPORT \
+			NOCTALIA_QT_PLUGIN NOCTALIA_QT_PLATFORM_PLUGIN \
+			NOCTALIA_QT_LOGGING NOCTALIA_DBUS_WRAPPED \
+			NOCTALIA_TU_DEBUG
+	}
+fi
+
+if ! declare -F mango_hwa_apply_native_env >/dev/null 2>&1; then
+	mango_hwa_apply_native_env() {
+		local p=${PREFIX:-/data/data/com.termux/files/usr}
+		local rt compat drivers="" icd="" candidate lib dir base entry
+		local ldpath="" seen_compat=0
+		local -a parts=() kept=()
+
+		export GALLIUM_DRIVER=zink
+		export MESA_LOADER_DRIVER_OVERRIDE=zink
+		export TU_DEBUG="${MANGO_CLIENT_TU_DEBUG:-noconform}"
+		export LIBGL_DRI3_DISABLE=1
+		export MESA_GL_VERSION_OVERRIDE=4.5
+		export MESA_GLSL_VERSION_OVERRIDE=450
+		export LIBGL_ALWAYS_SOFTWARE=0
+		export LIBGL_ALWAYS_INDIRECT=0
+		export MESA_GLX_FORCE_INDIRECT=0
+		export MESA_VK_WSI_PRESENT_MODE="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
+		export MESA_VK_WSI_DEBUG="${MESA_VK_WSI_DEBUG:-sw}"
+
+		if [[ -e $p/lib/dri/zink_dri.so ]]; then
+			drivers=$p/lib/dri
+		elif [[ -e $p/opt/mesa-kgsl/lib/dri/zink_dri.so ]]; then
+			drivers=$p/opt/mesa-kgsl/lib/dri
+		fi
+		if [[ -n $drivers ]]; then
+			export LIBGL_DRIVERS_PATH="$drivers"
+		else
+			unset LIBGL_DRIVERS_PATH
+		fi
+
+		for candidate in \
+			"$p/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
+			"$p/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json"; do
+			case "$candidate" in
+				*/libexec/mango-termux/*|*/rootfs/*|libexec/mango-termux/*|rootfs/*)
+					continue
+					;;
+			esac
+			[[ -r $candidate && -f $candidate ]] || continue
+			base=${candidate##*/}
+			case "${base,,}" in
+				*lvp*|*swiftshader*) continue ;;
+			esac
+			lib="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+				"$candidate" 2>/dev/null | head -n 1)"
+			[[ -n $lib ]] || continue
+			if [[ $lib != /* ]]; then
+				dir=${candidate%/*}
+				lib="$dir/$lib"
+			fi
+			base=${lib##*/}
+			case "${base,,}" in
+				*lvp*|*swiftshader*) continue ;;
+			esac
+			case "$lib" in
+				*/libexec/mango-termux/*|*/rootfs/*|libexec/mango-termux/*|rootfs/*)
+					continue
+					;;
+			esac
+			[[ -e $lib ]] || continue
+			icd=$candidate
+			break
+		done
+		if [[ -n $icd ]]; then
+			export VK_DRIVER_FILES="$icd"
+			export VK_ICD_FILENAMES="$icd"
+		else
+			unset VK_DRIVER_FILES VK_ICD_FILENAMES
+		fi
+
+		rt=${XDG_RUNTIME_DIR:-${TMPDIR:-$p/tmp}}
+		compat="$rt/mango-wlcompat"
+		if [[ -n ${LD_LIBRARY_PATH:-} ]]; then
+			IFS=: read -r -a parts <<< "${LD_LIBRARY_PATH:-}"
+			for entry in "${parts[@]}"; do
+				[[ -z $entry ]] && continue
+				if [[ $entry == "$compat" ]]; then
+					seen_compat=1
+					continue
+				fi
+				case "$entry" in
+					*/libexec/mango-termux/*|*/rootfs/*|rootfs/*|libexec/mango-termux/*)
+						continue
+						;;
+				esac
+				kept+=("$entry")
+			done
+		fi
+		if [[ -d $compat || $seen_compat -eq 1 ]]; then
+			ldpath="$compat"
+		fi
+		for entry in "${kept[@]}"; do
+			ldpath="${ldpath:+$ldpath:}$entry"
+		done
+		if [[ -n $ldpath ]]; then
+			export LD_LIBRARY_PATH="$ldpath"
+		else
+			unset LD_LIBRARY_PATH
+		fi
+	}
+fi
+
 session="$prefix/tmp/mango-session.env"
 
 # Values of the live compositor session win over a possibly stale session file.
@@ -36,6 +180,26 @@ keep_signature=${MANGO_INSTANCE_SIGNATURE:-}
 keep_xcursor_theme=${XCURSOR_THEME:-}
 keep_xcursor_size=${XCURSOR_SIZE:-}
 
+# Clear stale rootfs/software/Noctalia graphics state BEFORE sourcing the
+# session file so the session's native values win and cannot be pinned back to
+# llvmpipe, a rootfs ICD/vendor path, or Noctalia's glibc runtime.
+mango_hwa_reset_stale_env
+unset LD_PRELOAD LD_LIBRARY_PATH LD_LIBRARY_PATH_ORIG EGL_PLATFORM FD_KGSL_DMABUF
+unset __EGL_VENDOR_LIBRARY_DIRS __EGL_VENDOR_LIBRARY_FILENAMES
+unset LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH
+unset QML2_IMPORT_PATH QML_IMPORT_PATH QML_DISK_CACHE_PATH \
+	QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QSG_RHI_BACKEND \
+	QT_QUICK_BACKEND QT_LOGGING_RULES
+unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE \
+	MESA_DEBUG vblank_mode ZINK_DEBUG
+unset GTK_IM_MODULE GTK_IM_MODULES QT_IM_MODULE QT_IM_MODULES \
+	SDL_IM_MODULE GLFW_IM_MODULE XMODIFIERS INPUT_METHOD
+# Inherited XKB state belongs to Noctalia's rootfs/glibc environment; drop it
+# before the session file supplies the native XKB values.
+unset XKB_CONFIG_EXTRA_PATH XKB_CONFIG_ROOT XKB_DEFAULT_LAYOUT \
+	XKB_DEFAULT_VARIANT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES \
+	XKB_DEFAULT_MODEL
+
 if [[ -f $session && -r $session ]]; then
 	# Restores the native KGSL/Turnip overrides written by run-mango.sh.
 	set -a
@@ -44,6 +208,8 @@ if [[ -f $session && -r $session ]]; then
 	set +a
 fi
 
+session_path=${PATH:-}
+
 [[ -n $keep_wayland ]] && WAYLAND_DISPLAY=$keep_wayland
 [[ -n $keep_display ]] && DISPLAY=$keep_display
 [[ -n $keep_runtime ]] && XDG_RUNTIME_DIR=$keep_runtime
@@ -51,13 +217,71 @@ fi
 [[ -n $keep_signature ]] && MANGO_INSTANCE_SIGNATURE=$keep_signature
 [[ -n $keep_xcursor_theme ]] && XCURSOR_THEME=$keep_xcursor_theme
 [[ -n $keep_xcursor_size ]] && XCURSOR_SIZE=$keep_xcursor_size
+case "${XDG_RUNTIME_DIR:-}" in
+	*/rootfs|*/rootfs/*|rootfs|rootfs/*|*/libexec/mango-termux/*)
+		XDG_RUNTIME_DIR=$prefix/tmp
+		;;
+esac
 [[ -n ${XDG_RUNTIME_DIR:-} ]] || XDG_RUNTIME_DIR=$prefix/tmp
+
+# Noctalia runs with rootfs/glibc XKB paths; native clients keep the session's
+# XKB values (including grp:alt_shift_toggle and VARIANT) and use the Termux
+# xkeyboard-config tree.  Defaults only fill values the session did not set.
+if [[ -z ${XKB_CONFIG_ROOT:-} || ${XKB_CONFIG_ROOT:-} == *"/rootfs/"* ||
+	${XKB_CONFIG_ROOT:-} == */rootfs ||
+	${XKB_CONFIG_ROOT:-} == *"/libexec/mango-termux/"* ]]; then
+	if [[ -d $prefix/share/X11/xkb ]]; then
+		XKB_CONFIG_ROOT=$prefix/share/X11/xkb
+	else
+		unset XKB_CONFIG_ROOT
+	fi
+fi
+XKB_DEFAULT_LAYOUT=${XKB_DEFAULT_LAYOUT:-us,ru}
+XKB_DEFAULT_OPTIONS=${XKB_DEFAULT_OPTIONS:-grp:alt_shift_toggle,grp:win_space_toggle}
+XKB_DEFAULT_RULES=${XKB_DEFAULT_RULES:-evdev}
+XKB_DEFAULT_MODEL=${XKB_DEFAULT_MODEL:-pc105}
+if [[ -n ${XKB_CONFIG_ROOT:-} ]]; then
+	export XKB_CONFIG_ROOT
+else
+	unset XKB_CONFIG_ROOT
+fi
+export XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
+if [[ -n ${XKB_DEFAULT_VARIANT:-} ]]; then
+	export XKB_DEFAULT_VARIANT
+else
+	unset XKB_DEFAULT_VARIANT
+fi
 
 # Native Termux identity.
 PREFIX=$prefix
 HOME=$home
 TMPDIR=$prefix/tmp
-PATH=${XDG_RUNTIME_DIR:-$prefix/tmp}/mango-3d-bin:$prefix/bin:/system/bin:/system/xbin
+rt=${XDG_RUNTIME_DIR:-${TMPDIR:-$prefix/tmp}}
+
+# PATH: hwa-bin MUST be first, followed by the session 3D wrappers and native
+# Termux/system binaries.  Keep only reachable, non-rootfs session bin dirs.
+hwa_bin=$prefix/libexec/mango-termux/hwa-bin
+client_bin=$rt/mango-3d-bin
+PATH=$hwa_bin:$client_bin:$prefix/bin:/system/bin:/system/xbin
+if [[ -n $session_path ]]; then
+	IFS=: read -r -a session_path_parts <<< "$session_path"
+	for dir in "${session_path_parts[@]}"; do
+		[[ -n $dir ]] || continue
+		[[ $dir == /* ]] || continue
+		case "$dir" in
+			*/rootfs|*/rootfs/*|rootfs|rootfs/*|*/glibc|*/glibc/*|\
+				*/libexec/mango-termux/*)
+				continue
+				;;
+		esac
+		[[ -d $dir ]] || continue
+		case ":$PATH:" in
+			*":$dir:"*) continue ;;
+		esac
+		PATH=$PATH:$dir
+	done
+fi
+
 SHELL=$prefix/bin/fish
 [[ -x $SHELL ]] || SHELL=$prefix/bin/bash
 
@@ -91,109 +315,39 @@ if [[ -d $prefix/share/terminfo ]]; then
 fi
 
 # Drop everything that belongs to the rootfs, the glibc loader or Noctalia's
-# private runtime.
-unset LD_PRELOAD LD_LIBRARY_PATH_ORIG EGL_PLATFORM FD_KGSL_DMABUF
-unset __EGL_VENDOR_LIBRARY_DIRS LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH
+# private runtime, including any values a stale session file might carry.
+unset LD_PRELOAD LD_LIBRARY_PATH LD_LIBRARY_PATH_ORIG EGL_PLATFORM FD_KGSL_DMABUF
+unset __EGL_VENDOR_LIBRARY_DIRS __EGL_VENDOR_LIBRARY_FILENAMES
+unset LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH
+unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_DRIVER_FILES
 unset QML2_IMPORT_PATH QML_IMPORT_PATH QML_DISK_CACHE_PATH \
 	QT_PLUGIN_PATH QT_QPA_PLATFORM_PLUGIN_PATH QSG_RHI_BACKEND \
 	QT_QUICK_BACKEND QT_LOGGING_RULES
 unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE \
 	MESA_DEBUG vblank_mode ZINK_DEBUG
 unset NOCTALIA_ASSETS_DIR NOCTALIA_ROOTFS NOCTALIA_LOADER NOCTALIA_RPATH \
-	NOCTALIA_NATIVE_BIN NOCTALIA_EGL_DIR NOCTALIA_LIBGL_DRIVERS \
-	NOCTALIA_GBM_BACKENDS NOCTALIA_HAS_QT NOCTALIA_QML_CACHE \
-	NOCTALIA_QML_IMPORT NOCTALIA_QT_PLUGIN NOCTALIA_QT_PLATFORM_PLUGIN \
-	NOCTALIA_QT_LOGGING NOCTALIA_DBUS_WRAPPED
+	NOCTALIA_NATIVE_BIN NOCTALIA_TERMUX_GLIBC_LIBS NOCTALIA_EGL_LIB \
+	NOCTALIA_EGL_MANIFEST NOCTALIA_DIRECT_LOADER NOCTALIA_EGL_DIR \
+	NOCTALIA_EGL_VENDOR_FILENAMES NOCTALIA_LIBGL_DRIVERS \
+	NOCTALIA_GBM_BACKENDS NOCTALIA_GPU_MODEL NOCTALIA_LOW_END_GPU \
+	NOCTALIA_KGSL NOCTALIA_DRIVER_KGSL NOCTALIA_HWA \
+	NOCTALIA_SOFTWARE_FALLBACK NOCTALIA_VULKAN_DIR \
+	NOCTALIA_VULKAN_FREEDRENO NOCTALIA_VULKAN_LVP NOCTALIA_HAS_QT \
+	NOCTALIA_QML_CACHE NOCTALIA_QML_IMPORT NOCTALIA_QT_PLUGIN \
+	NOCTALIA_QT_PLATFORM_PLUGIN NOCTALIA_QT_LOGGING \
+	NOCTALIA_DBUS_WRAPPED NOCTALIA_TU_DEBUG
 unset GTK_IM_MODULE GTK_IM_MODULES QT_IM_MODULE QT_IM_MODULES \
 	SDL_IM_MODULE GLFW_IM_MODULE XMODIFIERS INPUT_METHOD
-unset XKB_CONFIG_EXTRA_PATH XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT \
-	XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL \
-	XKB_CONFIG_ROOT
+unset XKB_CONFIG_EXTRA_PATH
 
-# Noctalia runs with rootfs/glibc XKB paths; native clients must use the
-# Termux xkeyboard-config tree and the layout exported by run-mango.sh.
-if [[ -d $prefix/share/X11/xkb ]]; then
-	XKB_CONFIG_ROOT=$prefix/share/X11/xkb
-	export XKB_CONFIG_ROOT
-fi
-XKB_DEFAULT_LAYOUT=${XKB_DEFAULT_LAYOUT:-us,ru}
-XKB_DEFAULT_OPTIONS=${XKB_DEFAULT_OPTIONS:-grp:win_space_toggle}
-XKB_DEFAULT_RULES=${XKB_DEFAULT_RULES:-evdev}
-XKB_DEFAULT_MODEL=${XKB_DEFAULT_MODEL:-pc105}
-export XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
-
-# A live session pins native clients to hardware Mesa Zink/Turnip (the
-# nested Xwayland has no DRI3, so Godot uses Wayland and Blender uses
-# Vulkan). Respect that pin instead of re-applying the private KGSL driver.
-client_hw_gl=0
-if [[ ${MESA_LOADER_DRIVER_OVERRIDE:-} == zink &&
-	${GALLIUM_DRIVER:-} == zink ]]; then
-	client_hw_gl=1
-fi
-
-# Rebuild the native Freedreno/KGSL (or stock Mesa) paths from real Termux
-# files only.  Rootfs and glibc-loader directories never pass this filter.
-kgsl=""
-if [[ -f $prefix/opt/mesa-kgsl/lib/dri/kgsl_dri.so ]]; then
-	kgsl=$prefix/opt/mesa-kgsl
-elif [[ -f $prefix/lib/dri/kgsl_dri.so ]]; then
-	kgsl=$prefix
-fi
-
-if [[ -n $kgsl && $client_hw_gl == 0 ]]; then
-	LD_LIBRARY_PATH=$kgsl/lib
-	LIBGL_DRIVERS_PATH=$kgsl/lib/dri
-	MESA_LOADER_DRIVER_OVERRIDE=kgsl
-	GALLIUM_DRIVER=kgsl
-	export LD_LIBRARY_PATH LIBGL_DRIVERS_PATH \
-		MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER
-	if [[ -d $kgsl/lib/gbm ]]; then
-		GBM_BACKENDS_PATH=$kgsl/lib/gbm
-		export GBM_BACKENDS_PATH
-	fi
-fi
-
-if [[ $client_hw_gl == 1 ]]; then
-	LIBGL_DRIVERS_PATH=$prefix/lib/dri
-	export LIBGL_DRIVERS_PATH
-fi
-
-# The private ICD is only needed for the standalone KGSL path; with a live
-# Zink/Turnip session pin the session's stock ICD must reach clients untouched.
-if [[ $client_hw_gl == 0 ]]; then
-	icd=""
-	for candidate in \
-		"$prefix/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" \
-		"$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json"; do
-		if [[ -f $candidate ]]; then
-			icd=$candidate
-			break
-		fi
-	done
-	if [[ -n $icd ]]; then
-		VK_DRIVER_FILES=$icd
-		VK_ICD_FILENAMES=$icd
-		export VK_DRIVER_FILES VK_ICD_FILENAMES
-	else
-		unset VK_DRIVER_FILES VK_ICD_FILENAMES
-	fi
-fi
-
-egl=""
-for candidate in \
-	"$prefix/opt/mesa-kgsl/share/glvnd/egl_vendor.d/50_mesa.json" \
-	"$prefix/share/glvnd/egl_vendor.d/50_mesa.json"; do
-	if [[ -f $candidate ]]; then
-		egl=$candidate
-		break
-	fi
-done
-if [[ -n $egl && $client_hw_gl == 0 ]]; then
-	__EGL_VENDOR_LIBRARY_FILENAMES=$egl
-	export __EGL_VENDOR_LIBRARY_FILENAMES
-else
-	unset __EGL_VENDOR_LIBRARY_FILENAMES
-fi
+# Rebuild the native Zink/Turnip environment from Bionic files only.  With
+# /dev/kgsl-3d0 present this is always stock Mesa Zink + Bionic Turnip; no
+# private KGSL driver tree or Noctalia rootfs path is selected.
+LD_LIBRARY_PATH=$rt/mango-wlcompat
+export LD_LIBRARY_PATH
+mango_hwa_apply_native_env
+export LIBGL_ALWAYS_SOFTWARE=0
+export GALLIUM_DRIVER=zink MESA_LOADER_DRIVER_OVERRIDE=zink
 
 # Native XDG roots: no rootfs share/applications, icons or gschemas.
 XDG_DATA_HOME=$home/.local/share
@@ -215,10 +369,16 @@ fi
 export PREFIX HOME TMPDIR PATH SHELL TERMINAL TERM TERMINFO \
 	XDG_RUNTIME_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME \
 	XDG_CACHE_HOME XDG_DATA_DIRS XDG_CONFIG_DIRS XDG_SESSION_TYPE \
-	XDG_CURRENT_DESKTOP XKB_CONFIG_ROOT XKB_DEFAULT_LAYOUT \
-	XKB_DEFAULT_OPTIONS XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
+	XDG_CURRENT_DESKTOP XKB_DEFAULT_LAYOUT XKB_DEFAULT_OPTIONS \
+	XKB_DEFAULT_RULES XKB_DEFAULT_MODEL
 for name in WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS \
 	MANGO_INSTANCE_SIGNATURE XCURSOR_THEME XCURSOR_SIZE; do
+	[[ -n ${!name:-} ]] && export "$name"
+done
+for name in TU_DEBUG LIBGL_DRI3_DISABLE MESA_GL_VERSION_OVERRIDE \
+	MESA_GLSL_VERSION_OVERRIDE LIBGL_ALWAYS_INDIRECT \
+	MESA_GLX_FORCE_INDIRECT MESA_VK_WSI_PRESENT_MODE MESA_VK_WSI_DEBUG \
+	LIBGL_DRIVERS_PATH LD_LIBRARY_PATH VK_DRIVER_FILES VK_ICD_FILENAMES; do
 	[[ -n ${!name:-} ]] && export "$name"
 done
 
