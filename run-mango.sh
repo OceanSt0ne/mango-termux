@@ -60,6 +60,28 @@ wrapper_version() {
 }
 
 prefix="${PREFIX:-/data/data/com.termux/files/usr}"
+hwa_bin="$prefix/libexec/mango-termux/hwa-bin"
+
+# Build a client PATH with the persistent HWA wrappers first, then the legacy
+# per-session runtime dir, removing duplicate entries.
+compose_hwa_path() {
+  local hwa_dir="$1" rt_dir="$2" old_path="${3:-}"
+  local out="" part
+  local -a parts=()
+  if [[ -n "$old_path" ]]; then
+    IFS=: read -r -a parts <<<"$old_path"
+  fi
+  for part in "${parts[@]}"; do
+    [[ -z "$part" ]] && continue
+    [[ "$part" == "$hwa_dir" || "$part" == "$rt_dir" ]] && continue
+    out="${out:+$out:}$part"
+  done
+  if [[ -n "$out" ]]; then
+    printf '%s:%s:%s' "$hwa_dir" "$rt_dir" "$out"
+  else
+    printf '%s:%s' "$hwa_dir" "$rt_dir"
+  fi
+}
 
 # Universal session defaults. Keep caller overrides when they are non-empty,
 # but never inherit the PRoot /bin/bash as SHELL.
@@ -70,6 +92,22 @@ case "$XDG_RUNTIME_DIR" in
   "$prefix"/*) ;;
   *) XDG_RUNTIME_DIR="$TMPDIR" ;;
 esac
+
+# Unified native client HWA helpers. Prefer the installed helper; a source
+# checkout falls back to termux-compat/client-env.sh. Sourcing is optional so an
+# older installation without the helper keeps working.
+mango_client_env=""
+if [[ -r "$prefix/libexec/mango-termux/client-env.sh" ]]; then
+  mango_client_env="$prefix/libexec/mango-termux/client-env.sh"
+elif [[ -r "$script_dir/termux-compat/client-env.sh" ]]; then
+  mango_client_env="$script_dir/termux-compat/client-env.sh"
+fi
+if [[ -n "$mango_client_env" ]]; then
+  set +u
+  # shellcheck disable=SC1090
+  . "$mango_client_env" || true
+  set -u
+fi
 
 # Display owned by the outer Termux:X11 server. Never clean or reuse this one
 # for the nested Xwayland that mango starts.
@@ -809,6 +847,40 @@ export WORDCRAFT_WAYLAND DECKCRAFT_WAYLAND
 export XDG_RUNTIME_DIR
 chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
 
+# Ensure the persistent client HWA wrappers exist and put them first on PATH
+# before anything in the session (including autostarted clients) launches.
+# Failure here must never abort the compositor launch.
+hwa_setup=""
+if [[ -r "$prefix/libexec/mango-termux/setup-hwa-wrappers.sh" ]]; then
+  hwa_setup="$prefix/libexec/mango-termux/setup-hwa-wrappers.sh"
+elif [[ -r "$script_dir/termux-compat/setup-hwa-wrappers.sh" ]]; then
+  hwa_setup="$script_dir/termux-compat/setup-hwa-wrappers.sh"
+fi
+if [[ -n "$hwa_setup" ]]; then
+  bash "$hwa_setup" --quiet >/dev/null 2>&1 || true
+fi
+mkdir -p "$hwa_bin" 2>/dev/null || true
+export PREFIX TMPDIR XDG_RUNTIME_DIR
+# Put hwa-bin first exactly once, keeping every other non-empty PATH entry in
+# order (including the original first entry), and export the result.
+hwa_path_new="$hwa_bin"
+hwa_path_rest="${PATH:-}"
+while [[ -n "$hwa_path_rest" ]]; do
+  if [[ "$hwa_path_rest" == *:* ]]; then
+    hwa_path_part="${hwa_path_rest%%:*}"
+    hwa_path_rest="${hwa_path_rest#*:}"
+  else
+    hwa_path_part="$hwa_path_rest"
+    hwa_path_rest=""
+  fi
+  if [[ -n "$hwa_path_part" && "$hwa_path_part" != "$hwa_bin" ]]; then
+    hwa_path_new="${hwa_path_new}:$hwa_path_part"
+  fi
+done
+PATH="$hwa_path_new"
+unset hwa_path_new hwa_path_rest hwa_path_part
+export PATH
+
 # Load the optional audio helper (PulseAudio socket + monitor) when installed.
 # The helper is created in parallel; stay silent when it is absent.
 mango_audio_helper=""
@@ -826,13 +898,15 @@ if declare -F session_audio_init >/dev/null 2>&1; then
   session_audio_init || true
 fi
 
-# Prepare the per-session client runtime: stock-Mesa Wayland/Vulkan shims plus
-# PATH wrappers that steer GLX-only clients away from Zink GLX (it needs DRI3).
+# Prepare the per-session client runtime: stock-Mesa Wayland/Vulkan shims.
+# Persistent application wrappers live in $prefix/libexec/mango-termux/hwa-bin
+# (see setup-hwa-wrappers.sh); keep $rt/mango-3d-bin only as a legacy PATH
+# entry and remove old per-session wrapper copies.
 prepare_client_runtime() {
   rt="${XDG_RUNTIME_DIR:-$prefix/tmp}"
   local compat="$rt/mango-wlcompat"
   local bindir="$rt/mango-3d-bin"
-  local src name real wrapper
+  local src name
 
   mkdir -p "$compat" "$bindir" 2>/dev/null || return 0
   chmod 700 "$compat" "$bindir" 2>/dev/null || true
@@ -849,69 +923,13 @@ prepare_client_runtime() {
     ln -sfn "$src" "$compat/$name" 2>/dev/null || true
   done
 
-  # Godot: Xwayland exposes no DRI3, so use native Wayland unless the caller
-  # already selected a display or rendering driver (or asked for headless).
-  if [[ -x "$prefix/bin/godot" ]]; then
-    real="$prefix/bin/godot"
-    if wrapper="$(mktemp "$bindir/.godot.XXXXXX" 2>/dev/null)"; then
-      if {
-        printf '#!%s/bin/bash\n' "$prefix" &&
-        printf 'real=%q\n' "$real" &&
-        printf '%s\n' \
-          'extra=()' \
-          'headless=0' \
-          'has_display=0' \
-          'has_render=0' \
-          'for arg in "$@"; do' \
-          '  case "$arg" in' \
-          '    --headless) headless=1 ;;' \
-          '    --display-driver|--display-driver=*) has_display=1 ;;' \
-          '    --rendering-driver|--rendering-driver=*) has_render=1 ;;' \
-          '  esac' \
-          'done' \
-          'if [ "$headless" -eq 0 ]; then' \
-          '  [ "$has_display" -eq 1 ] || extra+=(--display-driver wayland)' \
-          '  [ "$has_render" -eq 1 ] || extra+=(--rendering-driver opengl3)' \
-          'fi' \
-          'exec "$real" "${extra[@]}" "$@"'
-      } >"$wrapper" 2>/dev/null; then
-        mv -f "$wrapper" "$bindir/godot" 2>/dev/null || rm -f "$wrapper"
-        chmod 0755 "$bindir/godot" 2>/dev/null || true
-      else
-        rm -f "$wrapper"
-      fi
-    fi
-  fi
-
-  # Blender: Vulkan Turnip works on X11 with MESA_VK_WSI_DEBUG=sw, while Zink
-  # GLX cannot; keep explicit modes (-b/--background, --gpu-backend) untouched.
-  if [[ -x "$prefix/bin/blender-5.2" ]]; then
-    real="$prefix/bin/blender-5.2"
-    if wrapper="$(mktemp "$bindir/.blender-5.2.XXXXXX" 2>/dev/null)"; then
-      if {
-        printf '#!%s/bin/bash\n' "$prefix" &&
-        printf 'real=%q\n' "$real" &&
-        printf '%s\n' \
-          'extra=()' \
-          'skip=0' \
-          'for arg in "$@"; do' \
-          '  case "$arg" in' \
-          '    -b|--background|--gpu-backend|--gpu-backend=*) skip=1 ;;' \
-          '  esac' \
-          'done' \
-          '[ "$skip" -eq 1 ] || extra+=(--gpu-backend vulkan)' \
-          'exec "$real" "${extra[@]}" "$@"'
-      } >"$wrapper" 2>/dev/null; then
-        mv -f "$wrapper" "$bindir/blender-5.2" 2>/dev/null || rm -f "$wrapper"
-        chmod 0755 "$bindir/blender-5.2" 2>/dev/null || true
-      else
-        rm -f "$wrapper"
-      fi
-    fi
-  fi
+  # Drop legacy per-session Godot/Blender wrappers; the persistent hwa-bin
+  # wrappers own flag injection and must not be shadowed by stale copies.
+  rm -f "$bindir/godot" "$bindir/blender-5.2" 2>/dev/null || true
 }
 
 persist_session_env() {
+  local rt="${XDG_RUNTIME_DIR:-$prefix/tmp}"
   prepare_client_runtime
   local dir="$prefix/tmp"
   local out="$dir/mango-session.env"
@@ -982,25 +1000,43 @@ persist_session_env() {
         printf 'export %s=%q\n' "$var" "${!var}"
       fi
     done &&
-    # Launched clients use stock Mesa: Zink on Turnip with software Vulkan WSI.
-    # Godot is routed to native Wayland and Blender to Vulkan because Zink GLX
-    # needs DRI3; the old swrast/llvmpipe pin is gone. This block lands last so
-    # no per-var loop value can overwrite it.
-    printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' zink &&
-    printf 'export GALLIUM_DRIVER=%q\n' zink &&
-    printf 'export LIBGL_ALWAYS_SOFTWARE=%q\n' 0 &&
-    printf 'export MESA_GL_VERSION_OVERRIDE=%q\n' 4.5 &&
-    printf 'export MESA_GLSL_VERSION_OVERRIDE=%q\n' 450 &&
-    printf 'export LIBGL_DRIVERS_PATH=%q\n' "$prefix/lib/dri" &&
-    printf 'export LD_LIBRARY_PATH=%q\n' "$rt/mango-wlcompat" &&
-    printf 'export MESA_VK_WSI_DEBUG=%q\n' sw &&
-    if [[ -f "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]]; then
-      printf 'export VK_DRIVER_FILES=%q\n' \
-        "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json" &&
-      printf 'export VK_ICD_FILENAMES=%q\n' \
-        "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    # Launched clients use the unified native HWA environment: stock Mesa Zink
+    # on Turnip with software Vulkan WSI. Use client-env.sh when installed;
+    # keep an inline fallback for standalone/older layouts. This block lands
+    # last so no per-var loop value can overwrite it.
+    if declare -F mango_hwa_emit_session_exports >/dev/null 2>&1 &&
+       mango_hwa_emit_session_exports; then
+      :
+    else
+      printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' zink &&
+      printf 'export GALLIUM_DRIVER=%q\n' zink &&
+      printf 'export TU_DEBUG=%q\n' "${MANGO_CLIENT_TU_DEBUG:-noconform}" &&
+      printf 'export LIBGL_DRI3_DISABLE=%q\n' 1 &&
+      printf 'export LIBGL_ALWAYS_SOFTWARE=%q\n' 0 &&
+      printf 'export LIBGL_ALWAYS_INDIRECT=%q\n' 0 &&
+      printf 'export MESA_GLX_FORCE_INDIRECT=%q\n' 0 &&
+      printf 'export MESA_GL_VERSION_OVERRIDE=%q\n' 4.5 &&
+      printf 'export MESA_GLSL_VERSION_OVERRIDE=%q\n' 450 &&
+      printf 'export MESA_VK_WSI_DEBUG=%q\n' "${MESA_VK_WSI_DEBUG:-sw}" &&
+      printf 'export LIBGL_DRIVERS_PATH=%q\n' "$prefix/lib/dri" &&
+      printf 'export LD_LIBRARY_PATH=%q\n' "$rt/mango-wlcompat" &&
+      if [[ -f "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]]; then
+        printf 'export VK_DRIVER_FILES=%q\n' \
+          "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json" &&
+        printf 'export VK_ICD_FILENAMES=%q\n' \
+          "$prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+      elif [[ -f "$prefix/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" ]]; then
+        printf 'export VK_DRIVER_FILES=%q\n' \
+          "$prefix/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json" &&
+        printf 'export VK_ICD_FILENAMES=%q\n' \
+          "$prefix/opt/mesa-kgsl/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+      else
+        printf 'unset VK_DRIVER_FILES VK_ICD_FILENAMES\n'
+      fi &&
+      printf 'unset EGL_PLATFORM\n'
     fi &&
-    printf 'export PATH=%q\n' "$rt/mango-3d-bin:$PATH"
+    printf 'export PATH=%q\n' \
+      "$(compose_hwa_path "$hwa_bin" "$rt/mango-3d-bin" "$PATH")"
   } >"$tmp" 2>/dev/null || {
     rm -f "$tmp"
     echo "warning: cannot write $out; skipping session env file." >&2
