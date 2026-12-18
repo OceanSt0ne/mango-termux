@@ -341,4 +341,15 @@ if get_option('termux')
     rename : 'mango-termux',
     install_mode : 'rwxr-xr-x',
   )
+
+  # Native client HWA helpers: sourced host environment and the persistent
+  # PATH wrapper generator used by setup/update/session startup.
+  install_data('termux-compat/client-env.sh',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
+    install_mode : 'rw-r--r--',
+  )
+  install_data('termux-compat/setup-hwa-wrappers.sh',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
+    install_mode : 'rwxr-xr-x',
+  )
 endif

@@ -1089,6 +1089,24 @@ install_session_audio_helper() {
   }
 }
 
+install_hwa_helpers() {
+  local client_env="$self_dir/termux-compat/client-env.sh"
+  local setup_wrappers="$self_dir/termux-compat/setup-hwa-wrappers.sh"
+  mkdir -p "$private_dir" || return 0
+  if [[ -f "$client_env" ]]; then
+    install -m 0644 "$client_env" "$private_dir/client-env.sh" 2>/dev/null || \
+      warn "could not install client-env.sh; client HWA env may be unmanaged"
+  fi
+  [[ -f "$setup_wrappers" ]] || return 0
+  install -m 0755 "$setup_wrappers" "$private_dir/setup-hwa-wrappers.sh" 2>/dev/null || {
+    warn "could not install setup-hwa-wrappers.sh; client wrappers may be unmanaged"
+    return 0
+  }
+  bash "$private_dir/setup-hwa-wrappers.sh" --quiet || \
+    warn "client HWA wrapper setup had issues; continuing"
+  return 0
+}
+
 setup_cava_mpd() {
   local script="$self_dir/termux-compat/setup-cava-mpd.sh"
   [[ -x "$script" ]] || return 0
@@ -1102,6 +1120,7 @@ apply_integrations() {
   cleanup_legacy_commands || true
   restore_terminal_desktops || true
   install_session_audio_helper || true
+  install_hwa_helpers || true
   if [[ "$install_integrations" == 1 ]]; then
     install_firefox_wrapper || true
     patch_firefox_desktops || true

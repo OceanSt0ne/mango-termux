@@ -122,6 +122,25 @@ if [[ -f ./termux-compat/session-audio.sh ]]; then
     warn "could not install session-audio.sh; audio may be unmanaged"
 fi
 
+# Keep the native client HWA environment and persistent wrapper generator
+# installed even when setup.sh is skipped or its integration stage is disabled.
+if [[ -f ./termux-compat/client-env.sh ]]; then
+  mkdir -p "$PREFIX/libexec/mango-termux" 2>/dev/null || true
+  install -m 0644 ./termux-compat/client-env.sh \
+    "$PREFIX/libexec/mango-termux/client-env.sh" 2>/dev/null || \
+    warn "could not install client-env.sh; client HWA env may be unmanaged"
+fi
+if [[ -f ./termux-compat/setup-hwa-wrappers.sh ]]; then
+  mkdir -p "$PREFIX/libexec/mango-termux" 2>/dev/null || true
+  if install -m 0755 ./termux-compat/setup-hwa-wrappers.sh \
+    "$PREFIX/libexec/mango-termux/setup-hwa-wrappers.sh" 2>/dev/null; then
+    bash "$PREFIX/libexec/mango-termux/setup-hwa-wrappers.sh" --quiet || \
+      warn "client HWA wrapper setup had issues; continuing"
+  else
+    warn "could not install setup-hwa-wrappers.sh; client wrappers may be unmanaged"
+  fi
+fi
+
 info ""
 info "Update complete."
 info "Start the session with:"
