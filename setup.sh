@@ -400,6 +400,7 @@ stage_dependencies() {
     termux-x11-nightly clang pkg-config ninja patchelf git python-pip \
     wlroots libwayland libwayland-protocols libxkbcommon libpixman \
     libdrm libxcb xcb-util-wm xcb-util-renderutil xwayland \
+    xtrans xorgproto libepoxy \
     libglvnd-dev mesa mesa-dev mesa-vulkan-icd-freedreno \
     littlecms vulkan-loader pcre2 pango cjson libandroid-wordexp \
     dpkg curl
@@ -1107,6 +1108,39 @@ install_hwa_helpers() {
   return 0
 }
 
+install_noctalia_wrappers() {
+  local name src
+  mkdir -p "$PREFIX/bin" 2>/dev/null || true
+  for name in noctalia-exec noctalia-terminal; do
+    src="$self_dir/termux-compat/$name"
+    [[ -f "$src" ]] || continue
+    install -m 0755 "$src" "$PREFIX/bin/$name" 2>/dev/null || \
+      warn "could not install $name; Noctalia wrapper may be stale"
+  done
+  return 0
+}
+
+install_xwayland_kgsl() {
+  local script="$self_dir/termux-compat/build-xwayland-kgsl.sh"
+  local patch="$self_dir/termux-compat/patches/xwayland-kgsl.patch"
+
+  # Patch/build/install is only meaningful on Adreno (KGSL) devices.
+  [[ -e /dev/kgsl-3d0 ]] || return 0
+  [[ -f "$script" ]] || return 0
+
+  mkdir -p "$private_dir/patches" 2>/dev/null || true
+  install -m 0755 "$script" "$private_dir/build-xwayland-kgsl.sh" 2>/dev/null || \
+    warn "could not install build-xwayland-kgsl.sh; patched Xwayland helper unavailable"
+  if [[ -f "$patch" ]]; then
+    install -m 0644 "$patch" "$private_dir/patches/xwayland-kgsl.patch" 2>/dev/null || \
+      warn "could not install xwayland-kgsl.patch"
+  fi
+
+  bash "$script" --quiet || \
+    warn "patched KGSL Xwayland build failed; stock Xwayland fallback remains available"
+  return 0
+}
+
 setup_cava_mpd() {
   local script="$self_dir/termux-compat/setup-cava-mpd.sh"
   [[ -x "$script" ]] || return 0
@@ -1121,6 +1155,8 @@ apply_integrations() {
   restore_terminal_desktops || true
   install_session_audio_helper || true
   install_hwa_helpers || true
+  install_noctalia_wrappers || true
+  install_xwayland_kgsl || true
   if [[ "$install_integrations" == 1 ]]; then
     install_firefox_wrapper || true
     patch_firefox_desktops || true

@@ -141,6 +141,33 @@ if [[ -f ./termux-compat/setup-hwa-wrappers.sh ]]; then
   fi
 fi
 
+# Keep the Noctalia wrappers in sync with the repo even when setup.sh is
+# skipped (--no-deps) or its integration stage is disabled.
+mkdir -p "$PREFIX/bin" 2>/dev/null || true
+for noctalia_wrapper in noctalia-exec noctalia-terminal; do
+  if [[ -f "./termux-compat/$noctalia_wrapper" ]]; then
+    install -m 0755 "./termux-compat/$noctalia_wrapper" \
+      "$PREFIX/bin/$noctalia_wrapper" 2>/dev/null || \
+      warn "could not install $noctalia_wrapper; Noctalia wrapper may be stale"
+  fi
+done
+
+# Keep the patched KGSL glamor/DRI3 Xwayland installed even when setup.sh is
+# skipped (--no-deps) or its integration stage is disabled.
+if [[ -e /dev/kgsl-3d0 && -f ./termux-compat/build-xwayland-kgsl.sh ]]; then
+  mkdir -p "$PREFIX/libexec/mango-termux/patches" 2>/dev/null || true
+  install -m 0755 ./termux-compat/build-xwayland-kgsl.sh \
+    "$PREFIX/libexec/mango-termux/build-xwayland-kgsl.sh" 2>/dev/null || \
+    warn "could not install build-xwayland-kgsl.sh; patched Xwayland helper unavailable"
+  if [[ -f ./termux-compat/patches/xwayland-kgsl.patch ]]; then
+    install -m 0644 ./termux-compat/patches/xwayland-kgsl.patch \
+      "$PREFIX/libexec/mango-termux/patches/xwayland-kgsl.patch" 2>/dev/null || \
+      warn "could not install xwayland-kgsl.patch"
+  fi
+  bash ./termux-compat/build-xwayland-kgsl.sh --quiet || \
+    warn "patched KGSL Xwayland build failed; stock Xwayland fallback remains available"
+fi
+
 info ""
 info "Update complete."
 info "Start the session with:"
