@@ -103,6 +103,7 @@ else
   unset LD_LIBRARY_PATH LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH
   unset __EGL_VENDOR_LIBRARY_FILENAMES __EGL_VENDOR_LIBRARY_DIRS
   unset MESA_VK_WSI_DEBUG VK_DRIVER_FILES VK_ICD_FILENAMES
+  unset LIBGL_DRI3_DISABLE
   unset NOCTALIA_ASSETS_DIR NOCTALIA_ROOTFS NOCTALIA_LOADER NOCTALIA_RPATH \
     NOCTALIA_NATIVE_BIN NOCTALIA_EGL_DIR NOCTALIA_LIBGL_DRIVERS \
     NOCTALIA_GBM_BACKENDS NOCTALIA_VULKAN_FREEDRENO \
@@ -148,9 +149,21 @@ if command -v mango_hwa_apply_native_env >/dev/null 2>&1; then
 else
   if [ -e /dev/kgsl-3d0 ]; then
     export GALLIUM_DRIVER=zink
-    export MESA_LOADER_DRIVER_OVERRIDE=zink
     export TU_DEBUG="${MANGO_CLIENT_TU_DEBUG:-noconform}"
-    export LIBGL_DRI3_DISABLE=1
+    if [ -n "${MANGO_XWAYLAND_GLAMOR:-}" ]; then
+      if [ "$MANGO_XWAYLAND_GLAMOR" = 1 ]; then __mango_dri3_disable=0; else __mango_dri3_disable=1; fi
+    elif [ -e /dev/kgsl-3d0 ] && [ -x "$PREFIX/opt/xwayland-kgsl/bin/Xwayland" ]; then
+      __mango_dri3_disable=0
+    else
+      __mango_dri3_disable=1
+    fi
+    if [ "$__mango_dri3_disable" = 0 ]; then
+      unset MESA_LOADER_DRIVER_OVERRIDE
+    else
+      export MESA_LOADER_DRIVER_OVERRIDE=zink
+    fi
+    export LIBGL_DRI3_DISABLE="$__mango_dri3_disable"
+    unset __mango_dri3_disable
     export MESA_GL_VERSION_OVERRIDE=4.5
     export MESA_GLSL_VERSION_OVERRIDE=450
     export LIBGL_ALWAYS_SOFTWARE=0
@@ -171,12 +184,33 @@ else
     done
     unset __mango_icd
   fi
-  if [ -d "$XDG_RUNTIME_DIR/mango-wlcompat" ]; then
-    case ":${LD_LIBRARY_PATH:-}:" in
-      *":$XDG_RUNTIME_DIR/mango-wlcompat:"*) ;;
-      *) export LD_LIBRARY_PATH="$XDG_RUNTIME_DIR/mango-wlcompat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+  __mango_ld_out=""
+  __mango_ld_rest=${LD_LIBRARY_PATH:-}
+  while [ -n "$__mango_ld_rest" ]; do
+    case "$__mango_ld_rest" in
+      *:*) __mango_ld_entry=${__mango_ld_rest%%:*}; __mango_ld_rest=${__mango_ld_rest#*:} ;;
+      *) __mango_ld_entry=$__mango_ld_rest; __mango_ld_rest="" ;;
     esac
+    [ -n "$__mango_ld_entry" ] || continue
+    if [ "$__mango_ld_entry" = "$XDG_RUNTIME_DIR/mango-wlcompat" ]; then
+      continue
+    fi
+    case "$__mango_ld_entry" in
+      */opt/mesa-kgsl|*/opt/mesa-kgsl/*|*/libexec/mango-termux/*|*/rootfs/*|libexec/mango-termux/*|rootfs/*)
+        continue
+        ;;
+    esac
+    __mango_ld_out="${__mango_ld_out:+$__mango_ld_out:}$__mango_ld_entry"
+  done
+  if [ -d "$XDG_RUNTIME_DIR/mango-wlcompat" ]; then
+    __mango_ld_out="$XDG_RUNTIME_DIR/mango-wlcompat${__mango_ld_out:+:$__mango_ld_out}"
   fi
+  if [ -n "$__mango_ld_out" ]; then
+    export LD_LIBRARY_PATH="$__mango_ld_out"
+  else
+    unset LD_LIBRARY_PATH
+  fi
+  unset __mango_ld_out __mango_ld_rest __mango_ld_entry
 fi
 EOF
 }

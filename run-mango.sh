@@ -27,8 +27,11 @@
 #   MANGO_TERMUX_RENDERER  turnip (default) = Mesa Zink + Turnip,
 #                          ahb = Android EGL/AHardwareBuffer, pixman = software
 #   MANGO_TERMUX_GPU       compatibility: 1 = ahb, 0 = pixman, turnip/zink = turnip
-#   MANGO_XWAYLAND_GLAMOR  1 = opt into the DRI3/glamor Xwayland server; default
-#                          0 = stable no-glamor server with indirect GLX
+#   MANGO_XWAYLAND_GLAMOR  1 = DRI3/glamor Xwayland server; 0 = rollback to
+#                          the stable no-glamor server (DRI3 disabled).
+#                          Default: auto, 1 when /dev/kgsl-3d0 and the patched
+#                          $PREFIX/opt/xwayland-kgsl/bin/Xwayland wrapper exist,
+#                          otherwise 0
 #   MANGO_X11_INPUT_PREFS  Termux:X11 input preferences applied at startup
 #                          (default: "touchMode:1", empty skips)
 #   MANGO_GTK_NO_DMABUF    0 = let GTK4 probe dmabuf; default 1 appends
@@ -646,10 +649,20 @@ fi
 priv_bin="$prefix/lib/mango-termux/mango"
 
 # Xwayland on Android: DRI3/DRM ioctls can abort the X socket with
-# "fatal IO error 25" when an X11 GL client probes the patched KGSL server.
-# Default to a stable no-glamor server with direct GLX and DRI3 disabled for
-# clients. Set MANGO_XWAYLAND_GLAMOR=1 to opt back into the DRI3 server.
-xwayland_glamor="${MANGO_XWAYLAND_GLAMOR:-0}"
+# "fatal IO error 25" when an X11 GL client probes the unpatched server.
+# Default to the patched KGSL glamor/DRI3 server when /dev/kgsl-3d0 and the
+# $PREFIX/opt/xwayland-kgsl/bin/Xwayland wrapper are present. Set
+# MANGO_XWAYLAND_GLAMOR=0 to roll back to the stable no-glamor server with
+# direct GLX and DRI3 disabled for clients.
+xwayland_patched="$prefix/opt/xwayland-kgsl/bin/Xwayland"
+xwayland_glamor="${MANGO_XWAYLAND_GLAMOR:-}"
+if [[ -z "$xwayland_glamor" ]]; then
+  if [[ -e /dev/kgsl-3d0 && -x "$xwayland_patched" ]]; then
+    xwayland_glamor=1
+  else
+    xwayland_glamor=0
+  fi
+fi
 export MANGO_XWAYLAND_GLAMOR="$xwayland_glamor"
 if [[ "$xwayland_glamor" == "1" ]]; then
   unset XWAYLAND_NO_GLAMOR
@@ -657,8 +670,12 @@ if [[ "$xwayland_glamor" == "1" ]]; then
   # A stale outer env must not force indirect GLX when glamor was requested.
   export LIBGL_ALWAYS_INDIRECT=0
   export MESA_GLX_FORCE_INDIRECT=0
-  if [[ -z "${WLR_XWAYLAND:-}" && -x "$prefix/opt/xwayland-kgsl/bin/Xwayland" ]]; then
-    export WLR_XWAYLAND="$prefix/opt/xwayland-kgsl/bin/Xwayland"
+  if [[ -z "${WLR_XWAYLAND:-}" ]]; then
+    if [[ -x "$xwayland_patched" ]]; then
+      export WLR_XWAYLAND="$xwayland_patched"
+    else
+      echo "warning: MANGO_XWAYLAND_GLAMOR=1 but $xwayland_patched is not executable; using stock Xwayland" >&2
+    fi
   fi
 else
   export XWAYLAND_NO_GLAMOR=1
@@ -933,7 +950,10 @@ persist_session_env() {
   prepare_client_runtime
   local dir="$prefix/tmp"
   local out="$dir/mango-session.env"
-  local tmp var
+  local tmp var dri3_disable=1
+  if [[ "$xwayland_glamor" == "1" ]]; then
+    dri3_disable=0
+  fi
   if ! mkdir -p "$dir" 2>/dev/null; then
     echo "warning: cannot create $dir; skipping session env file." >&2
     return 0
@@ -1008,10 +1028,14 @@ persist_session_env() {
        mango_hwa_emit_session_exports; then
       :
     else
-      printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' zink &&
+      if [[ "$xwayland_glamor" == "1" ]]; then
+        printf 'unset MESA_LOADER_DRIVER_OVERRIDE\n'
+      else
+        printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' zink
+      fi &&
       printf 'export GALLIUM_DRIVER=%q\n' zink &&
       printf 'export TU_DEBUG=%q\n' "${MANGO_CLIENT_TU_DEBUG:-noconform}" &&
-      printf 'export LIBGL_DRI3_DISABLE=%q\n' 1 &&
+      printf 'export LIBGL_DRI3_DISABLE=%q\n' "$dri3_disable" &&
       printf 'export LIBGL_ALWAYS_SOFTWARE=%q\n' 0 &&
       printf 'export LIBGL_ALWAYS_INDIRECT=%q\n' 0 &&
       printf 'export MESA_GLX_FORCE_INDIRECT=%q\n' 0 &&

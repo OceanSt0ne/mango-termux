@@ -40,7 +40,7 @@ Mango — Wayland-композитор. Этот репозиторий — ег
 
 - Только Adreno. MediaTek, Exynos, Tensor и другие SoC не поддерживаются.
 - В Termux:X11 нет DRI3, кадры AHB копируются через SHM.
-- Сервер Xwayland по умолчанию — стабильный без glamor с косвенным GLX.
+- На устройствах с `/dev/kgsl-3d0` сервер Xwayland по умолчанию — патченная Bionic-сборка с glamor, DRI3/Present/GLX и KGSL GBM/EGL. Без `/dev/kgsl-3d0` или с `MANGO_XWAYLAND_GLAMOR=0` используется стабильный запасной вариант без glamor с отключёнными прямым GLX/DRI3.
 
 ## 2. Установка
 
@@ -55,7 +55,7 @@ bash setup.sh
 
 1. Автоматически устанавливает зависимости Termux (`apt update`, `x11-repo`/`tur-repo`, затем пакеты сборки).
 2. Предлагает выбрать сервер X11 (`termux-x11` или `termux-x11-extra`, если установлен), установить ли оболочку Noctalia, установить ли дополнительные патчи/интеграции, какой графический драйвер использовать (`freedreno` для Adreno/Turnip+Zink; `panfrost` запланирован, но пока недоступен).
-3. Собирает и устанавливает MangoWM, по желанию устанавливает Noctalia, применяет интеграции и сохраняет профиль в `$PREFIX/etc/mango-termux/install.env`.
+3. Собирает и устанавливает MangoWM, при наличии `/dev/kgsl-3d0` собирает патченный KGSL Xwayland с glamor/DRI3, по желанию устанавливает Noctalia, применяет интеграции и сохраняет профиль в `$PREFIX/etc/mango-termux/install.env`.
 4. Удаляет устаревшие отдельные команды (`mango-integrate`, `mango-firefox`, `mango-noctalia`, `mango-gpu-run` и т.д.); `mango-termux` — единственный запускающий бинарник, который вам нужен.
 
 Запускайте из Termux. Используйте `bash setup.sh --yes` для неинтерактивной установки с настройками по умолчанию, или `bash setup.sh --no-deps`, чтобы пропустить установку пакетов.
@@ -93,7 +93,7 @@ cd ~/mango-termux
 bash update.sh
 ```
 
-`update.sh` забирает изменения из `origin/main`, пересобирает MangoWM через Meson/Ninja, переустанавливает лаунчер `mango-termux` и повторно применяет сохранённый профиль установки (Noctalia и интеграции, если они были установлены).
+`update.sh` забирает изменения из `origin/main`, пересобирает MangoWM через Meson/Ninja, переустанавливает лаунчер `mango-termux`, обновляет патченный KGSL Xwayland при наличии `/dev/kgsl-3d0` и повторно применяет сохранённый профиль установки (Noctalia и интеграции, если они были установлены).
 
 Используйте `mango-termux --gpu-probe [--check]` для проверки обнаруженного GPU, ICD и реального GL-рендерера.
 
@@ -116,15 +116,17 @@ grep -a 'llvmpipe' "$PREFIX/tmp/mango-session.log" || echo "no llvmpipe"
 
 Ожидается строка `zink Vulkan ... Turnip`; `llvmpipe` не должен появляться на обычном пути Adreno.
 
-### Стабильность 3D и Xwayland (Godot, Blender)
+### 3D, Xwayland и аппаратно-ускоренный X11 (Godot, Blender, Steam)
 
-Вложенный сервер Xwayland на `:1` не имеет DRI3. Лаунчер держит Xwayland без glamor (`XWAYLAND_NO_GLAMOR=1`), отключает DRI3 через `LIBGL_DRI3_DISABLE=1` и фиксирует косвенный GLX выключенным (`LIBGL_ALWAYS_INDIRECT=0`, `MESA_GLX_FORCE_INDIRECT=0`). Xwayland остаётся без glamor с выключенным прямым GLX ради стабильности, но поскольку Zink GLX требует DRI3, Godot работает как нативный клиент Wayland на Zink, а Blender остаётся на X11 и использует Vulkan; оба остаются управляемыми клиентами, PID Xwayland стабилен, а ошибки `X connection to :1 broken` нет.
+При наличии `/dev/kgsl-3d0` команды `setup.sh`, `update.sh` и старт сессии собирают и используют патченный Bionic Xwayland (`termux-compat/build-xwayland-kgsl.sh`, устанавливается в `$PREFIX/opt/xwayland-kgsl/bin/{Xwayland,Xwayland.real}`). Он включает glamor с путём KGSL GBM/EGL на Bionic Mesa 27 (Zink/Turnip). Сам сервер Xwayland предоставляет DRI3, Present и GLX, а `/dev/kgsl-3d0` используется через `DRI3Open`. Поэтому X11-приложения, которые сами запрашивают X11/GLX/DRI3 (например, Extreme Tux Racer), получают аппаратное ускорение автоматически, без обёрток с флагами для отдельных приложений и ручных патчей. Собственный установленный лаунчер Steam по-прежнему явно передаёт `-cef-disable-gpu`/`--disable-gpu` и фиксирует `GALLIUM_DRIVER=llvmpipe`/SwiftShader для своего интерфейса; эта конфигурация запуска намеренно не изменялась, а игры Steam через Proton/Vulkan используют Turnip напрямую. `mango-termux` автоматически включает этот KGSL glamor Xwayland по умолчанию, когда существует `/dev/kgsl-3d0` и обёртка.
+
+Откат: `MANGO_XWAYLAND_GLAMOR=0 mango-termux --restart` возвращает стоковый Xwayland без glamor (`XWAYLAND_NO_GLAMOR=1`, обёртка `+iglx -shm`, `LIBGL_DRI3_DISABLE=1`) для диагностики. `MANGO_XWAYLAND_GLAMOR=1` явно выбирает сервер с glamor/DRI3. В стоковом запасном варианте нет DRI3 и прямое GLX отключено, поэтому Godot может работать как нативный клиент Wayland на Zink, а Blender остаётся на X11 с Vulkan; оба остаются управляемыми клиентами, а PID Xwayland стабилен.
 
 Не включайте косвенный GLX (`LIBGL_ALWAYS_INDIRECT=1`/`MESA_GLX_FORCE_INDIRECT=1`). В тестах он воспроизводил разрыв соединения и убивал Xwayland с ошибкой `X connection to :1 broken`.
 
 Приватный стек KGSL/Zink Mesa композитора (`MESA_LOADER_DRIVER_OVERRIDE=kgsl`, `GALLIUM_DRIVER=kgsl`, `LD_LIBRARY_PATH`, `LIBGL_DRIVERS_PATH`, `GBM_BACKENDS_PATH` в `$PREFIX/opt/mesa-kgsl` и `__EGL_VENDOR_LIBRARY_FILENAMES`) ограничен композитором и не пишется в `$PREFIX/tmp/mango-session.env`, а glibc-rootfs Noctalia изолирован от нативного Bionic Vulkan ICD. При наличии `/dev/kgsl-3d0` единое окружение клиентского HWA из `termux-compat/client-env.sh` (устанавливается в `$PREFIX/libexec/mango-termux/client-env.sh`) активно по умолчанию. Оно экспортирует `GALLIUM_DRIVER=zink`, `MESA_LOADER_DRIVER_OVERRIDE=zink`, `TU_DEBUG=noconform`, `LIBGL_DRI3_DISABLE=1`, `MESA_GL_VERSION_OVERRIDE=4.5`, `MESA_GLSL_VERSION_OVERRIDE=450`, `LIBGL_ALWAYS_SOFTWARE=0`, `LIBGL_DRIVERS_PATH=$PREFIX/lib/dri`, `LD_LIBRARY_PATH=$XDG_RUNTIME_DIR/mango-wlcompat` (версионированные символические ссылки на soname Wayland), `MESA_VK_WSI_DEBUG=sw` (программный WSI только для презентации Vulkan на X11) и Bionic Turnip `VK_DRIVER_FILES`/`VK_ICD_FILENAMES=$PREFIX/share/vulkan/icd.d/freedreno_icd.aarch64.json`; llvmpipe никогда не выбирается. Задайте `MANGO_CLIENT_TU_DEBUG`, чтобы переопределить `TU_DEBUG` для клиентов.
 
-Zink GLX невозможен на `:1` без DRI3, поэтому `termux-compat/setup-hwa-wrappers.sh` создаёт постоянные обёртки в `$PREFIX/libexec/mango-termux/hwa-bin` при установке, обновлении и старте сессии. Этот каталог добавляется в начало `PATH` для запусков из терминала и меню Noctalia без перезаписи системных пакетов в `$PREFIX/bin`; обёртки создаются только для установленных бинарников, пользовательские флаги сохраняются, ручные патчи и флаги не нужны, а пользовательские конфигурации в `~/.config` не затрагиваются:
+С патченным Xwayland X11 GLX/DRI3 работает без обёрток. `termux-compat/setup-hwa-wrappers.sh` по-прежнему создаёт постоянные обёртки в `$PREFIX/libexec/mango-termux/hwa-bin` при установке, обновлении и старте сессии для выбора нативного Wayland и флагов бэкенда. Этот каталог добавляется в начало `PATH` для запусков из терминала и меню Noctalia без перезаписи системных пакетов в `$PREFIX/bin`; обёртки создаются только для установленных бинарников, пользовательские флаги сохраняются, ручные патчи и флаги не нужны, а пользовательские конфигурации в `~/.config` не затрагиваются:
 
 - `godot`/`godot4`: добавляет `--rendering-driver vulkan` и, при наличии сокета Wayland, Wayland display driver, если пользователь не передал явные `--rendering-driver`/`--display-driver` или `--headless`.
 - `blender`/`blender-5.2` (с алиасом `blender`, если установлен только `blender-5.2`): аппаратный путь GPU, безопасный на Xwayland (существующая логика флагов бэкенда), с полным окружением Zink/OpenGL 4.5.
@@ -134,7 +136,7 @@ Zink GLX невозможен на `:1` без DRI3, поэтому `termux-comp
 
 Бэкенд Wayland в Godot находит `libwayland-client.so.0` и `libwayland-cursor.so.0` через версионированные символические ссылки в `$XDG_RUNTIME_DIR/mango-wlcompat` (Termux поставляет неверсионированные `.so`, а копии из glibc-rootfs несовместимы с bionic). Эта сборка `blender-5.2` инициализирует только бэкенд X11 GHOST, поэтому остаётся на X11 и использует Turnip Vulkan; `env -u DISPLAY` не даёт ей Wayland.
 
-Для Vulkan на X11 клиенты используют программный WSI: файл окружения сессии задаёт `MESA_VK_WSI_DEBUG=sw`, а `MANGO_XWAYLAND_SOFTWARE_WSI=1` также экспортирует его при старте сессии. Это повышает стабильность Vulkan на X11, но снижает производительность.
+Для Vulkan на X11 клиенты по-прежнему используют программный WSI по умолчанию: файл окружения сессии задаёт `MESA_VK_WSI_DEBUG=sw`, а `MANGO_XWAYLAND_SOFTWARE_WSI=1` также экспортирует его при старте сессии. DRI3/GLX аппаратно ускорен через патченный Xwayland, тогда как этот WSI по умолчанию сохранён для стабильности Vulkan на X11, пока не проверено обратное; он повышает стабильность, но снижает производительность.
 
 ## 5. Нативная Noctalia
 
@@ -196,7 +198,7 @@ mango-termux --gpu-probe --check
 - llvmpipe или отсутствие эффектов: установите стек KGSL, проверьте `$PREFIX/opt/mesa-kgsl/lib/dri/kgsl_dri.so`, затем выполните `mango-termux --restart`.
 - `Waiting for Termux:X11 to resize to full screen ...` не завершается: откройте Termux:X11 на весь экран и выполните `mango-termux --restart`.
 - Noctalia чёрная или прозрачная: проверьте кастомный форк wlroots-termux, маркер патченного `libEGL` (`mango-egl-kopper`) и `MESA_VK_WSI_DEBUG=sw` в `runtime.env`; затем `mango-termux --restart`.
-- `X connection to :1 broken`: убедитесь, что действуют значения лаунчера по умолчанию для прямого GLX (`XWAYLAND_NO_GLAMOR=1`, `LIBGL_DRI3_DISABLE=1`, `LIBGL_ALWAYS_INDIRECT=0`, `MESA_GLX_FORCE_INDIRECT=0`); не включайте косвенный GLX — он воспроизводит разрыв.
+- `X connection to :1 broken` / fatal IO 25: если патченный glamor/KGSL Xwayland вызывает проблемы на вашем устройстве, откатитесь командой `MANGO_XWAYLAND_GLAMOR=0 mango-termux --restart` (стоковый Xwayland без glamor с `XWAYLAND_NO_GLAMOR=1`, `LIBGL_DRI3_DISABLE=1`, `+iglx -shm`); не включайте косвенный GLX — он воспроизводит разрыв.
 - Нет полос cava: проверьте `pactl list short sinks`, повторно выполните `bash termux-compat/setup-cava-mpd.sh` и запускайте `cava-mango` вместо обычной `cava`.
 - Нет Turnip с поддержкой KGSL: выполните `termux-compat/build-arch-turnip.sh`, затем `bash setup.sh --from-profile`.
 - `Termux glibc loader not found`: `apt install glibc-repo && apt update && apt install glibc-runner`.
