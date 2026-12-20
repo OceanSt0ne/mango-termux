@@ -77,8 +77,20 @@ mango_hwa_drivers_path() {
 	return 1
 }
 
+mango_hwa_xwayland_dri3_active() {
+	local prefix=${PREFIX:-/data/data/com.termux/files/usr}
+	local glamor=${MANGO_XWAYLAND_GLAMOR:-}
+
+	if [[ -n $glamor ]]; then
+		[[ $glamor == 1 ]]
+		return
+	fi
+	[[ -e /dev/kgsl-3d0 && -x "$prefix/opt/xwayland-kgsl/bin/Xwayland" ]]
+}
+
 mango_hwa_reset_stale_env() {
 	unset LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT \
+		LIBGL_DRI3_DISABLE \
 		MESA_GLX_FORCE_INDIRECT MESA_LOADER_DRIVER_OVERRIDE \
 		GALLIUM_DRIVER TU_DEBUG ZINK_DESCRIPTORS \
 		MESA_VK_WSI_DEBUG MESA_VK_WSI_PRESENT_MODE \
@@ -111,9 +123,18 @@ mango_hwa_apply_native_env() {
 	local seen_compat=0
 
 	export GALLIUM_DRIVER=zink
-	export MESA_LOADER_DRIVER_OVERRIDE=zink
 	export TU_DEBUG="${MANGO_CLIENT_TU_DEBUG:-noconform}"
-	export LIBGL_DRI3_DISABLE=1
+	if mango_hwa_xwayland_dri3_active; then
+		# KGSL glamor Xwayland DRI3 lets Mesa auto-select Zink/Turnip.
+		# Do not pin the loader override: launchers that pin their own
+		# Vulkan driver (for example Steam's SwiftShader) inherit it and
+		# break with a Zink-over-SwiftShader mismatch.
+		unset MESA_LOADER_DRIVER_OVERRIDE
+		export LIBGL_DRI3_DISABLE=0
+	else
+		export MESA_LOADER_DRIVER_OVERRIDE=zink
+		export LIBGL_DRI3_DISABLE=1
+	fi
 	export MESA_GL_VERSION_OVERRIDE=4.5
 	export MESA_GLSL_VERSION_OVERRIDE=450
 	export LIBGL_ALWAYS_SOFTWARE=0
@@ -148,7 +169,8 @@ mango_hwa_apply_native_env() {
 				continue
 			fi
 			case "$entry" in
-				*/libexec/mango-termux/*|*/rootfs/*|libexec/mango-termux/*|rootfs/*)
+				*/libexec/mango-termux/*|*/rootfs/*|libexec/mango-termux/*|rootfs/*|\
+					*/opt/mesa-kgsl|*/opt/mesa-kgsl/*)
 					continue
 					;;
 			esac
@@ -176,7 +198,12 @@ mango_hwa_emit_session_exports() {
 	local tu_debug="${MANGO_CLIENT_TU_DEBUG:-noconform}"
 	local present_mode="${MESA_VK_WSI_PRESENT_MODE:-fifo}"
 	local wsi_debug="${MESA_VK_WSI_DEBUG:-sw}"
+	local dri3_disable=1
 	local -a parts=()
+
+	if mango_hwa_xwayland_dri3_active; then
+		dri3_disable=0
+	fi
 
 	rt=${XDG_RUNTIME_DIR:-${TMPDIR:-$prefix/tmp}}
 	compat="$rt/mango-wlcompat"
@@ -191,7 +218,8 @@ mango_hwa_emit_session_exports() {
 			[[ -z $entry ]] && continue
 			[[ $entry == "$compat" ]] && continue
 			case "$entry" in
-				*/libexec/mango-termux/*|*/rootfs/*|libexec/mango-termux/*|rootfs/*)
+				*/libexec/mango-termux/*|*/rootfs/*|libexec/mango-termux/*|rootfs/*|\
+					*/opt/mesa-kgsl|*/opt/mesa-kgsl/*)
 					continue
 					;;
 			esac
@@ -201,9 +229,13 @@ mango_hwa_emit_session_exports() {
 
 	if mango_hwa_kgsl_present; then
 		printf 'export GALLIUM_DRIVER=%q\n' zink
-		printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' zink
+		if mango_hwa_xwayland_dri3_active; then
+			printf 'unset MESA_LOADER_DRIVER_OVERRIDE\n'
+		else
+			printf 'export MESA_LOADER_DRIVER_OVERRIDE=%q\n' zink
+		fi
 		printf 'export TU_DEBUG=%q\n' "$tu_debug"
-		printf 'export LIBGL_DRI3_DISABLE=%q\n' 1
+		printf 'export LIBGL_DRI3_DISABLE=%q\n' "$dri3_disable"
 		printf 'export MESA_GL_VERSION_OVERRIDE=%q\n' 4.5
 		printf 'export MESA_GLSL_VERSION_OVERRIDE=%q\n' 450
 		printf 'export LIBGL_ALWAYS_SOFTWARE=%q\n' 0

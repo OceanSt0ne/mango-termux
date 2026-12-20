@@ -37,11 +37,24 @@ if [[ -r $helper && -f $helper ]]; then
 	. "$helper"
 fi
 
+if ! declare -F mango_hwa_xwayland_dri3_active >/dev/null 2>&1; then
+	mango_hwa_xwayland_dri3_active() {
+		local p=${PREFIX:-/data/data/com.termux/files/usr}
+		local glamor=${MANGO_XWAYLAND_GLAMOR:-}
+		if [[ -n $glamor ]]; then
+			[[ $glamor == 1 ]]
+			return
+		fi
+		[[ -e /dev/kgsl-3d0 && -x "$p/opt/xwayland-kgsl/bin/Xwayland" ]]
+	}
+fi
+
 # Minimal inline fallback when the installed helper is missing.  It still pins
 # clients to Bionic Zink/Turnip and never to llvmpipe or a private glibc stack.
 if ! declare -F mango_hwa_reset_stale_env >/dev/null 2>&1; then
 	mango_hwa_reset_stale_env() {
 		unset LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT \
+			LIBGL_DRI3_DISABLE \
 			MESA_GLX_FORCE_INDIRECT MESA_LOADER_DRIVER_OVERRIDE \
 			GALLIUM_DRIVER TU_DEBUG ZINK_DESCRIPTORS \
 			MESA_VK_WSI_DEBUG MESA_VK_WSI_PRESENT_MODE \
@@ -75,9 +88,17 @@ if ! declare -F mango_hwa_apply_native_env >/dev/null 2>&1; then
 		local -a parts=() kept=()
 
 		export GALLIUM_DRIVER=zink
-		export MESA_LOADER_DRIVER_OVERRIDE=zink
 		export TU_DEBUG="${MANGO_CLIENT_TU_DEBUG:-noconform}"
-		export LIBGL_DRI3_DISABLE=1
+		if mango_hwa_xwayland_dri3_active; then
+			# KGSL glamor Xwayland DRI3 lets Mesa auto-select Zink/Turnip.
+			# Do not pin the loader override for launchers that set their
+			# own Vulkan driver (for example Steam's SwiftShader).
+			unset MESA_LOADER_DRIVER_OVERRIDE
+			export LIBGL_DRI3_DISABLE=0
+		else
+			export MESA_LOADER_DRIVER_OVERRIDE=zink
+			export LIBGL_DRI3_DISABLE=1
+		fi
 		export MESA_GL_VERSION_OVERRIDE=4.5
 		export MESA_GLSL_VERSION_OVERRIDE=450
 		export LIBGL_ALWAYS_SOFTWARE=0
@@ -148,7 +169,8 @@ if ! declare -F mango_hwa_apply_native_env >/dev/null 2>&1; then
 					continue
 				fi
 				case "$entry" in
-					*/libexec/mango-termux/*|*/rootfs/*|rootfs/*|libexec/mango-termux/*)
+					*/libexec/mango-termux/*|*/rootfs/*|rootfs/*|libexec/mango-termux/*|\
+						*/opt/mesa-kgsl|*/opt/mesa-kgsl/*)
 						continue
 						;;
 				esac
@@ -347,7 +369,12 @@ LD_LIBRARY_PATH=$rt/mango-wlcompat
 export LD_LIBRARY_PATH
 mango_hwa_apply_native_env
 export LIBGL_ALWAYS_SOFTWARE=0
-export GALLIUM_DRIVER=zink MESA_LOADER_DRIVER_OVERRIDE=zink
+export GALLIUM_DRIVER=zink
+if mango_hwa_xwayland_dri3_active; then
+	unset MESA_LOADER_DRIVER_OVERRIDE
+else
+	export MESA_LOADER_DRIVER_OVERRIDE=zink
+fi
 
 # Native XDG roots: no rootfs share/applications, icons or gschemas.
 XDG_DATA_HOME=$home/.local/share
