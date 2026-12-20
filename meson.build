@@ -352,4 +352,15 @@ if get_option('termux')
     install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
     install_mode : 'rwxr-xr-x',
   )
+
+  # Patched Bionic Xwayland (glamor + KGSL DRI3/GLX) builder and its patch.
+  # Kept side by side so the installed script finds patches/ next to itself.
+  install_data('termux-compat/build-xwayland-kgsl.sh',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
+    install_mode : 'rwxr-xr-x',
+  )
+  install_data('termux-compat/patches/xwayland-kgsl.patch',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux', 'patches'),
+    install_mode : 'rw-r--r--',
+  )
 endif

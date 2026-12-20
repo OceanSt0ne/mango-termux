@@ -1,0 +1,492 @@
+diff -ruN a/Xext/shm.c b/Xext/shm.c
+--- a/Xext/shm.c	2026-12-20 15:56:27.139322567 +0300
++++ b/Xext/shm.c	2026-12-20 15:56:27.162655903 +0300
+@@ -61,6 +61,7 @@
+ #include "protocol-versions.h"
+ #include "busfault.h"
+ 
++#include <linux/ioctl.h>
+ /* Needed for Solaris cross-zone shared memory extension */
+ #ifdef HAVE_SHMCTL64
+ #include <sys/ipc_impl.h>
+@@ -1142,6 +1143,20 @@
+     FreeResource (shmdesc->resource, RT_NONE);
+ }
+ 
++static int 
++shm_tmpfile_size(int fd) 
++{
++    char path[PATH_MAX] = {0};
++    char realpath[256] = {0};
++    sprintf(path, "/proc/self/fd/%d", fd);
++
++    int size;
++    if (readlink(path, realpath, sizeof(realpath)) != -1 && !strcmp("/dev/ashmem", realpath))
++        return ioctl(fd, /* ASHMEM_GET_SIZE */ _IO(0x77, 4), NULL);
++    else
++        return 0;
++}
++
+ static int
+ ProcShmAttachFd(ClientPtr client)
+ {
+@@ -1161,7 +1176,7 @@
+     if (fd < 0)
+         return BadMatch;
+ 
+-    if (fstat(fd, &statb) < 0 || statb.st_size == 0) {
++    if (fstat(fd, &statb) < 0 || (statb.st_size == 0 && (statb.st_size = shm_tmpfile_size(fd)) == 0)) {
+         close(fd);
+         return BadMatch;
+     }
+@@ -1257,6 +1272,28 @@
+     return -1;
+ }
+ 
++static inline int
++shm_tmpfile_sized(size_t size)
++{
++    int fd, ret;
++    long flags;
++    fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
++    if (fd < 0)
++        return fd;
++    ret = ioctl(fd, /* ASHMEM_SET_SIZE */ _IOW(0x77, 3, size_t), size);
++    if (ret < 0)
++        goto err;
++    flags = fcntl(fd, F_GETFD);
++    if (flags == -1)
++        goto err;
++    if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1)
++        goto err;
++    return fd;
++    err:
++    close(fd);
++    return ret;
++}
++
+ static int
+ ProcShmCreateSegment(ClientPtr client)
+ {
+@@ -1276,13 +1313,9 @@
+         client->errorValue = stuff->readOnly;
+         return BadValue;
+     }
+-    fd = shm_tmpfile();
++    fd = shm_tmpfile_sized(stuff->size);
+     if (fd < 0)
+         return BadAlloc;
+-    if (ftruncate(fd, stuff->size) < 0) {
+-        close(fd);
+-        return BadAlloc;
+-    }
+     shmdesc = malloc(sizeof(ShmDescRec));
+     if (!shmdesc) {
+         close(fd);
+diff -ruN a/Xext/xf86bigfont.c b/Xext/xf86bigfont.c
+--- a/Xext/xf86bigfont.c	2026-12-20 15:56:27.309322584 +0300
++++ b/Xext/xf86bigfont.c	2026-12-20 15:56:27.352655922 +0300
+@@ -719,16 +719,7 @@
+         /* fprintf(stderr, "signature = 0x%08X\n", signature); */
+ 
+         FontShmdescIndex = xfont2_allocate_font_private_index();
+-
+-#if !defined(CSRG_BASED) && !defined(__CYGWIN__)
+-        pagesize = SHMLBA;
+-#else
+-#ifdef _SC_PAGESIZE
+         pagesize = sysconf(_SC_PAGESIZE);
+-#else
+-        pagesize = getpagesize();
+-#endif
+-#endif
+ #endif
+     }
+ }
+diff -ruN a/dix/stubmain.c b/dix/stubmain.c
+--- a/dix/stubmain.c	2026-12-20 15:56:27.499322603 +0300
++++ b/dix/stubmain.c	2026-12-20 15:56:27.545989275 +0300
+@@ -23,6 +23,7 @@
+ 
+ ******************************************************************/
+ 
++extern const char *xf86LogFile;
+ int dix_main(int argc, char *argv[], char *envp[]);
+ 
+ /*
+@@ -31,5 +32,9 @@
+ int
+ main(int argc, char *argv[], char *envp[])
+ {
++#ifdef ANDROID
++	xf86LogFile = "/dev/null";
++#endif
++
+     return dix_main(argc, argv, envp);
+ }
+diff -ruN a/hw/xwayland/xwayland-dmabuf.c b/hw/xwayland/xwayland-dmabuf.c
+--- a/hw/xwayland/xwayland-dmabuf.c	2026-12-20 15:56:27.649322618 +0300
++++ b/hw/xwayland/xwayland-dmabuf.c	2026-12-20 15:56:27.675989288 +0300
+@@ -128,6 +128,9 @@
+ {
+     struct xwl_window *xwl_window;
+ 
++    if (xwl_screen->is_kgsl)
++        return TRUE;
++
+     /*
+      * If we are using dmabuf v4, then we need to check in the main
+      * device and per-window format lists. For older protocol
+@@ -242,6 +245,17 @@
+     if (!xwl_screen->dmabuf)
+         return FALSE;
+ 
++    if (xwl_screen->is_kgsl) {
++        *formats = calloc(3, sizeof(CARD32));
++        if (*formats == NULL)
++            return FALSE;
++        (*formats)[0] = WL_DRM_FORMAT_XRGB8888;
++        (*formats)[1] = WL_DRM_FORMAT_ARGB8888;
++        (*formats)[2] = WL_DRM_FORMAT_ARGB2101010;
++        *num_formats = 3;
++        return TRUE;
++    }
++
+     if (xwl_screen->dmabuf_protocol_version >= 4) {
+         drmDevice *main_dev = xwl_gbm_get_main_device(xwl_screen);
+ 
+@@ -328,6 +342,9 @@
+     if (!xwl_screen->dmabuf)
+         return FALSE;
+ 
++    if (xwl_screen->is_kgsl)
++        return FALSE;
++
+     if (xwl_screen->dmabuf_protocol_version >= 4) {
+         main_dev = xwl_gbm_get_main_device(xwl_screen);
+ 
+@@ -355,6 +372,9 @@
+     if (supports_scanout)
+         *supports_scanout = FALSE;
+ 
++    if (xwl_screen->is_kgsl)
++        return FALSE;
++
+     /* We can only return per-drawable modifiers if the compositor supports feedback */
+     if (xwl_screen->dmabuf_protocol_version < 4)
+         return TRUE;
+diff -ruN a/hw/xwayland/xwayland-glamor-gbm.c b/hw/xwayland/xwayland-glamor-gbm.c
+--- a/hw/xwayland/xwayland-glamor-gbm.c	2026-12-20 15:56:27.839322637 +0300
++++ b/hw/xwayland/xwayland-glamor-gbm.c	2026-12-20 15:56:27.879322641 +0300
+@@ -1607,6 +1607,24 @@
+ {
+     struct xwl_gbm_private *xwl_gbm = xwl_gbm_get(xwl_screen);
+     drmDevice *main_dev;
++    const char *kgsl_device = getenv("XWAYLAND_KGSL_DEVICE");
++
++    if (kgsl_device && kgsl_device[0]) {
++        xwl_gbm->device_name = strdup(kgsl_device);
++        if (!xwl_gbm->device_name)
++            return FALSE;
++
++        xwl_gbm->drm_fd = open(xwl_gbm->device_name, O_RDWR | O_CLOEXEC);
++        if (xwl_gbm->drm_fd < 0) {
++            ErrorF("wayland-egl: could not open %s (%s)\n",
++                   xwl_gbm->device_name, strerror(errno));
++            return FALSE;
++        }
++
++        xwl_gbm->fd_render_node = TRUE;
++        xwl_screen->is_kgsl = TRUE;
++        return TRUE;
++    }
+ 
+     while (!xwl_screen->default_feedback.feedback_done) {
+         if (wl_display_dispatch(xwl_screen->display) < 0) {
+diff -ruN a/hw/xwayland/xwayland-screen.h b/hw/xwayland/xwayland-screen.h
+--- a/hw/xwayland/xwayland-screen.h	2026-12-20 15:56:28.039322657 +0300
++++ b/hw/xwayland/xwayland-screen.h	2026-12-20 15:56:28.075989327 +0300
+@@ -111,6 +111,7 @@
+     struct zwp_keyboard_shortcuts_inhibitor_v1 *shortcuts_inhibit;
+     struct zwp_linux_dmabuf_v1 *dmabuf;
+     int dmabuf_protocol_version;
++    Bool is_kgsl;
+     struct xwl_dmabuf_feedback default_feedback;
+     struct zxdg_output_manager_v1 *xdg_output_manager;
+     struct wp_viewporter *viewporter;
+diff -ruN a/hw/xwayland/xwayland-shm.c b/hw/xwayland/xwayland-shm.c
+--- a/hw/xwayland/xwayland-shm.c	2026-12-20 15:56:28.192656006 +0300
++++ b/hw/xwayland/xwayland-shm.c	2026-12-20 15:56:28.225989342 +0300
+@@ -35,6 +35,7 @@
+ #include <errno.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <sys/ioctl.h>
+ 
+ #include "os/osdep.h"
+ 
+@@ -95,6 +96,46 @@
+     return os_move_fd(fd);
+ }
+ 
++#define HAVE_MEMFD_CREATE
++static inline int memfd_create(const char *name, unsigned int flags) {
++#ifndef __NR_memfd_create
++#if defined __i386__
++#define __NR_memfd_create 356
++#elif defined __x86_64__
++#define __NR_memfd_create 319
++#elif defined __arm__
++#define __NR_memfd_create 385
++#elif defined __aarch64__
++#define __NR_memfd_create 279
++#endif
++#endif
++#ifdef __NR_memfd_create
++    return syscall(__NR_memfd_create, name, flags);
++#else
++    errno = ENOSYS;
++       return -1;
++#endif
++}
++
++static inline int ashmem_create_region(off_t size) {
++    int ret, flags, fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
++    if (fd < 0)
++        return fd;
++    ret = ioctl(fd, /** ASHMEM_SET_SIZE */ _IOW(0x77, 3, size_t), size);
++    if (ret < 0)
++        goto err;
++    flags = fcntl(fd, F_GETFD);
++    if (flags == -1)
++        goto err;
++    if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1)
++        goto err;
++
++    return fd;
++    err:
++    close(fd);
++    return ret;
++}
++
+ /*
+  * Create a new, unique, anonymous file of the given size, and
+  * return the file descriptor for it. The file descriptor is set
+@@ -144,6 +185,9 @@
+         fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK);
+     } else
+ #endif
++    if ((fd = ashmem_create_region(size)) >= 0) {
++        return fd;
++    } else
+     {
+         path = getenv("XDG_RUNTIME_DIR");
+         if (!path) {
+diff -ruN a/os/access.c b/os/access.c
+--- a/os/access.c	2026-12-20 15:56:28.359322689 +0300
++++ b/os/access.c	2026-12-20 15:56:28.395989359 +0300
+@@ -959,7 +959,7 @@
+ #if defined WIN32 && defined __MINGW32__
+ #define ETC_HOST_PREFIX "X"
+ #else
+-#define ETC_HOST_PREFIX "/etc/X"
++#define ETC_HOST_PREFIX "/data/data/com.termux/files/usr/etc/X"
+ #endif
+ #define ETC_HOST_SUFFIX ".hosts"
+     fnamelen = strlen(ETC_HOST_PREFIX) + strlen(ETC_HOST_SUFFIX) +
+diff -ruN a/os/backtrace.c b/os/backtrace.c
+--- a/os/backtrace.c	2026-12-20 15:56:28.509322704 +0300
++++ b/os/backtrace.c	2026-12-20 15:56:28.542656041 +0300
+@@ -324,14 +324,13 @@
+         /* CHILD */
+         char parent[16];
+ 
+-        seteuid(0);
+         close(STDIN_FILENO);
+         close(STDOUT_FILENO);
+         dup2(pipefd[1], STDOUT_FILENO);
+         closefrom(STDERR_FILENO);
+ 
+         snprintf(parent, sizeof(parent), "%d", getppid());
+-        execle("/usr/bin/pstack", "pstack", parent, NULL);
++        execle("/data/data/com.termux/files/usr/bin/pstack", "pstack", parent, NULL);
+         exit(1);
+     }
+     else {
+diff -ruN a/os/osinit.c b/os/osinit.c
+--- a/os/osinit.c	2026-12-20 15:56:28.669322720 +0300
++++ b/os/osinit.c	2026-12-20 15:56:28.702656057 +0300
+@@ -72,7 +72,7 @@
+ #endif
+ 
+ #ifndef ADMPATH
+-#define ADMPATH "/usr/adm/X%smsgs"
++#define ADMPATH "/data/data/com.termux/files/usr/adm/X%smsgs"
+ #endif
+ 
+ #ifdef RLIMIT_DATA
+@@ -264,11 +264,6 @@
+         }
+ #endif /* !XQUARTZ */
+ 
+-#if !defined(WIN32) || defined(__CYGWIN__)
+-        if (getpgrp() == 0)
+-            setpgid(0, 0);
+-#endif
+-
+ #ifdef RLIMIT_DATA
+         if (limitDataSpace >= 0) {
+             struct rlimit rlim;
+diff -ruN a/os/utils.c b/os/utils.c
+--- a/os/utils.c	2026-12-20 15:56:28.832656069 +0300
++++ b/os/utils.c	2026-12-20 15:56:28.869322740 +0300
+@@ -227,7 +227,7 @@
+  * server at a time.  This keeps the servers from stomping on each other
+  * if the user forgets to give them different display numbers.
+  */
+-#define LOCK_DIR "/tmp"
++#define LOCK_DIR "/data/data/com.termux/files/usr/tmp"
+ #define LOCK_TMP_PREFIX "/.tX"
+ #define LOCK_PREFIX "/.X"
+ #define LOCK_SUFFIX "-lock"
+@@ -319,7 +319,7 @@
+     i = 0;
+     haslock = 0;
+     while ((!haslock) && (i++ < 3)) {
+-        haslock = (link(tmp, LockFile) == 0);
++        haslock = (rename(tmp, LockFile) == 0);
+         if (haslock) {
+             /*
+              * We're done.
+@@ -1343,10 +1343,6 @@
+ #endif
+         return NULL;
+     case 0:                    /* child */
+-        if (setgid(getgid()) == -1)
+-            _exit(127);
+-        if (setuid(getuid()) == -1)
+-            _exit(127);
+         if (*type == 'r') {
+             if (pdes[1] != 1) {
+                 /* stdout */
+@@ -1363,7 +1359,7 @@
+             }
+             close(pdes[1]);
+         }
+-        execl("/bin/sh", "sh", "-c", command, (char *) NULL);
++        execl("/data/data/com.termux/files/usr/bin/sh", "sh", "-c", command, (char *) NULL);
+         _exit(127);
+     }
+ 
+@@ -1408,22 +1404,9 @@
+ Fopen(const char *file, const char *type)
+ {
+     FILE *iop;
+-    int ruid, euid;
+ 
+-    ruid = getuid();
+-    euid = geteuid();
+-
+-    if (seteuid(ruid) == -1) {
+-        return NULL;
+-    }
+     iop = fopen(file, type);
+ 
+-    if (seteuid(euid) == -1) {
+-        if (iop) {
+-            fclose(iop);
+-        }
+-        return NULL;
+-    }
+     return iop;
+ }
+ 
+@@ -1498,7 +1481,7 @@
+     else if (getenv("TMP") != NULL)
+         return getenv("TMP");
+     else
+-        return "/tmp";
++        return "/data/data/com.termux/files/usr/tmp";
+ }
+ 
+ int
+@@ -1548,64 +1531,7 @@
+ Bool
+ PrivsElevated(void)
+ {
+-    static Bool privsTested = FALSE;
+-    static Bool privsElevated = TRUE;
+-
+-    if (!privsTested) {
+-#if defined(WIN32)
+-        privsElevated = FALSE;
+-#else
+-        if ((getuid() != geteuid()) || (getgid() != getegid())) {
+-            privsElevated = TRUE;
+-        }
+-        else {
+-#if defined(HAVE_ISSETUGID)
+-            privsElevated = issetugid();
+-#elif defined(HAVE_GETRESUID)
+-            uid_t ruid, euid, suid;
+-            gid_t rgid, egid, sgid;
+-
+-            if ((getresuid(&ruid, &euid, &suid) == 0) &&
+-                (getresgid(&rgid, &egid, &sgid) == 0)) {
+-                privsElevated = (euid != suid) || (egid != sgid);
+-            }
+-            else {
+-                printf("Failed getresuid or getresgid");
+-                /* Something went wrong, make defensive assumption */
+-                privsElevated = TRUE;
+-            }
+-#else
+-            if (getuid() == 0) {
+-                /* running as root: uid==euid==0 */
+-                privsElevated = FALSE;
+-            }
+-            else {
+-                /*
+-                 * If there are saved ID's the process might still be privileged
+-                 * even though the above test succeeded. If issetugid() and
+-                 * getresgid() aren't available, test this by trying to set
+-                 * euid to 0.
+-                 */
+-                unsigned int oldeuid;
+-
+-                oldeuid = geteuid();
+-
+-                if (seteuid(0) != 0) {
+-                    privsElevated = FALSE;
+-                }
+-                else {
+-                    if (seteuid(oldeuid) != 0) {
+-                        FatalError("Failed to drop privileges.  Exiting\n");
+-                    }
+-                    privsElevated = TRUE;
+-                }
+-            }
+-#endif
+-        }
+-#endif
+-        privsTested = TRUE;
+-    }
+-    return privsElevated;
++    return FALSE;
+ }
+ 
+ /*
+diff -ruN a/xkb/ddxLoad.c b/xkb/ddxLoad.c
+--- a/xkb/ddxLoad.c	2026-12-20 15:56:28.989322752 +0300
++++ b/xkb/ddxLoad.c	2026-12-20 15:56:29.019322755 +0300
+@@ -91,8 +91,8 @@
+     if (directory)
+         r = snprintf(outdir, size, "%s%s", directory, pathsep);
+     if (r < 0 || r >= size) {
+-        assert(strlen("/tmp/") < size);
+-        strcpy(outdir, "/tmp/");
++        assert(strlen("/data/data/com.termux/files/usr/tmp/") < size);
++        strcpy(outdir, "/data/data/com.termux/files/usr/tmp/");
+     }
+ }
+ 
