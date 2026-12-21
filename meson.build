@@ -378,4 +378,13 @@ if get_option('termux')
     rename : 'steam-openat2-shim.so',
     install_mode : 'rwxr-xr-x',
   )
+  install_data('termux-compat/steam-pv-root-shim.c',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
+    install_mode : 'rw-r--r--',
+  )
+  install_data('termux-compat/prebuilt/steam-pv-root-shim.prebuilt',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux', 'prebuilt'),
+    rename : 'steam-pv-root-shim.so',
+    install_mode : 'rwxr-xr-x',
+  )
 endif

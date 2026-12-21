@@ -1145,6 +1145,8 @@ install_steam_termux_fixups() {
   local helper="$self_dir/termux-compat/steam-termux-fixups.sh"
   local src="$self_dir/termux-compat/steam-openat2-shim.c"
   local prebuilt="$self_dir/termux-compat/prebuilt/steam-openat2-shim.prebuilt"
+  local pv_src="$self_dir/termux-compat/steam-pv-root-shim.c"
+  local pv_prebuilt="$self_dir/termux-compat/prebuilt/steam-pv-root-shim.prebuilt"
 
   [[ -f "$helper" ]] || return 0
 
@@ -1158,6 +1160,14 @@ install_steam_termux_fixups() {
   if [[ -f "$prebuilt" ]]; then
     install -m 0755 "$prebuilt" "$private_dir/prebuilt/steam-openat2-shim.so" 2>/dev/null || \
       warn "could not install prebuilt steam-openat2-shim.so"
+  fi
+  if [[ -f "$pv_src" ]]; then
+    install -m 0644 "$pv_src" "$private_dir/steam-pv-root-shim.c" 2>/dev/null || \
+      warn "could not install steam-pv-root-shim.c"
+  fi
+  if [[ -f "$pv_prebuilt" ]]; then
+    install -m 0755 "$pv_prebuilt" "$private_dir/prebuilt/steam-pv-root-shim.so" 2>/dev/null || \
+      warn "could not install prebuilt steam-pv-root-shim.so"
   fi
 
   bash "$helper" --quiet || \

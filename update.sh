@@ -185,6 +185,16 @@ if [[ -f ./termux-compat/steam-termux-fixups.sh ]]; then
       "$PREFIX/libexec/mango-termux/prebuilt/steam-openat2-shim.so" 2>/dev/null || \
       warn "could not install prebuilt steam-openat2-shim.so"
   fi
+  if [[ -f ./termux-compat/steam-pv-root-shim.c ]]; then
+    install -m 0644 ./termux-compat/steam-pv-root-shim.c \
+      "$PREFIX/libexec/mango-termux/steam-pv-root-shim.c" 2>/dev/null || \
+      warn "could not install steam-pv-root-shim.c"
+  fi
+  if [[ -f ./termux-compat/prebuilt/steam-pv-root-shim.prebuilt ]]; then
+    install -m 0755 ./termux-compat/prebuilt/steam-pv-root-shim.prebuilt \
+      "$PREFIX/libexec/mango-termux/prebuilt/steam-pv-root-shim.so" 2>/dev/null || \
+      warn "could not install prebuilt steam-pv-root-shim.so"
+  fi
   bash ./termux-compat/steam-termux-fixups.sh --quiet || \
     warn "Steam Termux fixups had issues; continuing"
 fi
