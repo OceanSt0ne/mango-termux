@@ -363,4 +363,19 @@ if get_option('termux')
     install_dir : join_paths(get_option('libexecdir'), 'mango-termux', 'patches'),
     install_mode : 'rw-r--r--',
   )
+
+  # Steam Termux fixups helper, openat2 shim source, and prebuilt shim.
+  install_data('termux-compat/steam-termux-fixups.sh',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
+    install_mode : 'rwxr-xr-x',
+  )
+  install_data('termux-compat/steam-openat2-shim.c',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux'),
+    install_mode : 'rw-r--r--',
+  )
+  install_data('termux-compat/prebuilt/steam-openat2-shim.prebuilt',
+    install_dir : join_paths(get_option('libexecdir'), 'mango-termux', 'prebuilt'),
+    rename : 'steam-openat2-shim.so',
+    install_mode : 'rwxr-xr-x',
+  )
 endif

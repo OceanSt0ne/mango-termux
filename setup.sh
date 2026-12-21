@@ -403,7 +403,7 @@ stage_dependencies() {
     xtrans xorgproto libepoxy \
     libglvnd-dev mesa mesa-dev mesa-vulkan-icd-freedreno \
     littlecms vulkan-loader pcre2 pango cjson libandroid-wordexp \
-    dpkg curl
+    dpkg curl glib xdg-user-dirs gsettings-desktop-schemas termux-tools
 
   # Optional native Noctalia dependencies. Keep them best-effort: MangoWM
   # itself still builds and runs without a glibc rootfs.
@@ -1141,6 +1141,30 @@ install_xwayland_kgsl() {
   return 0
 }
 
+install_steam_termux_fixups() {
+  local helper="$self_dir/termux-compat/steam-termux-fixups.sh"
+  local src="$self_dir/termux-compat/steam-openat2-shim.c"
+  local prebuilt="$self_dir/termux-compat/prebuilt/steam-openat2-shim.prebuilt"
+
+  [[ -f "$helper" ]] || return 0
+
+  mkdir -p "$private_dir/prebuilt" 2>/dev/null || true
+  install -m 0755 "$helper" "$private_dir/steam-termux-fixups.sh" 2>/dev/null || \
+    warn "could not install steam-termux-fixups.sh; Steam fixups unavailable"
+  if [[ -f "$src" ]]; then
+    install -m 0644 "$src" "$private_dir/steam-openat2-shim.c" 2>/dev/null || \
+      warn "could not install steam-openat2-shim.c"
+  fi
+  if [[ -f "$prebuilt" ]]; then
+    install -m 0755 "$prebuilt" "$private_dir/prebuilt/steam-openat2-shim.so" 2>/dev/null || \
+      warn "could not install prebuilt steam-openat2-shim.so"
+  fi
+
+  bash "$helper" --quiet || \
+    warn "Steam Termux fixups had issues; continuing"
+  return 0
+}
+
 setup_cava_mpd() {
   local script="$self_dir/termux-compat/setup-cava-mpd.sh"
   [[ -x "$script" ]] || return 0
@@ -1157,6 +1181,7 @@ apply_integrations() {
   install_hwa_helpers || true
   install_noctalia_wrappers || true
   install_xwayland_kgsl || true
+  install_steam_termux_fixups || true
   if [[ "$install_integrations" == 1 ]]; then
     install_firefox_wrapper || true
     patch_firefox_desktops || true
