@@ -90,7 +90,7 @@ write_content() {
     rm -f -- "$tmp"
     if [[ $mode != preserve ]]; then
       cur=$(stat -c %a -- "$target" 2>/dev/null || true)
-      if [[ $cur != "$final_mode" ]]; then
+      if [[ $cur != "${final_mode#0}" ]]; then
         if chmod "$final_mode" "$target" 2>/dev/null; then
           changed "chmod $final_mode $target"
         else
@@ -132,7 +132,7 @@ copy_if_changed() {
   if [[ -f $target ]] && cmp -s -- "$tmp" "$target"; then
     rm -f -- "$tmp"
     cur=$(stat -c %a -- "$target" 2>/dev/null || true)
-    if [[ $cur != "$mode" ]]; then
+    if [[ $cur != "${mode#0}" ]]; then
       if chmod "$mode" "$target" 2>/dev/null; then
         changed "chmod $mode $target"
       else
@@ -349,6 +349,60 @@ fixup_openat2_shim() {
   fi
 }
 
+fixup_pv_root_shim() {
+  local libs=$STEAM_ROOT/steam-linux-libs
+  local target_c=$STEAM_ROOT/steam-pv-root-shim.c
+  local target_so=$libs/steam-pv-root-shim.so
+  local src_c="" cand
+  [[ -d $libs ]] || return 0
+
+  for cand in "$script_dir/steam-pv-root-shim.c" "$PRIVATE_DIR/steam-pv-root-shim.c"; do
+    if [[ -f $cand ]]; then
+      src_c=$cand
+      break
+    fi
+  done
+  if [[ -z $src_c && -f $target_c ]]; then
+    src_c=$target_c
+  fi
+  if [[ -n $src_c ]]; then
+    copy_if_changed "$src_c" "$target_c" 0644
+  elif [[ ! -f $target_c ]]; then
+    warn "steam-pv-root-shim.c not found; pressure-vessel shim source unavailable"
+  fi
+
+  local installed=0
+  for cand in \
+    "$script_dir/prebuilt/steam-pv-root-shim.prebuilt" \
+    "$script_dir/prebuilt/steam-pv-root-shim.so" \
+    "$script_dir/steam-pv-root-shim.so" \
+    "$PRIVATE_DIR/prebuilt/steam-pv-root-shim.prebuilt" \
+    "$PRIVATE_DIR/prebuilt/steam-pv-root-shim.so" \
+    "$PRIVATE_DIR/steam-pv-root-shim.so"
+  do
+    if [[ -s $cand ]]; then
+      copy_if_changed "$cand" "$target_so" 0755
+      installed=1
+      break
+    fi
+  done
+  if (( installed == 0 )); then
+    if [[ -s $target_so ]]; then
+      local cur
+      cur=$(stat -c %a -- "$target_so" 2>/dev/null || true)
+      if [[ $cur != 755 ]]; then
+        if chmod 0755 "$target_so" 2>/dev/null; then
+          changed "chmod 0755 $target_so"
+        else
+          warn "cannot chmod $target_so"
+        fi
+      fi
+    else
+      warn "steam-pv-root-shim.so missing; install prebuilt/steam-pv-root-shim.so"
+    fi
+  fi
+}
+
 fixup_steam_wrapper() {
   local content
   content=$(cat <<'EOF'
@@ -365,6 +419,7 @@ export GSETTINGS_SCHEMA_DIR="$PREFIX/share/glib-2.0/schemas"
 export GTK_USE_PORTAL=0
 export XDG_DATA_DIRS="$PREFIX/share"
 unset MESA_LOADER_DRIVER_OVERRIDE
+export PRESSURE_VESSEL_NO_BWRAP=1
 
 steam_fixups="$PREFIX/libexec/mango-termux/steam-termux-fixups.sh"
 if [ -z "${MANGO_STEAM_FIXUPS_DONE:-}" ] && [ -x "$steam_fixups" ]; then
@@ -417,6 +472,7 @@ if 'OPENAT2_SHIM=' not in s:
 if '# mango-termux steam env' not in s:
     block = (
         '# mango-termux steam env\n'
+        'export PRESSURE_VESSEL_NO_BWRAP=1\n'
         'if [[ -d $STEAM_LINUX_LIBS/gbm ]]; then\n'
         '  export GBM_BACKENDS_PATH="$STEAM_LINUX_LIBS/gbm"\n'
         'fi\n'
@@ -446,6 +502,12 @@ if '# mango-termux steam env' not in s:
         m2 = re.search(r'(?m)^(set -[^\n]*\n)', s)
         if m2:
             s = s[:m2.end()] + block + s[m2.end():]
+
+# Ensure an existing marked steam-env block also bypasses pressure-vessel.
+if 'PRESSURE_VESSEL_NO_BWRAP=' not in s:
+    m = re.search(r'(?m)^(# mango-termux steam env\n)', s)
+    if m:
+        s = s[:m.end()] + 'export PRESSURE_VESSEL_NO_BWRAP=1\n' + s[m.end():]
 
 # 3. Copy the openat2 shim beside the patched path shim.
 shim_cp = 'cp -p "$OPENAT2_SHIM" "$STEAM_DIR/steam-openat2-shim.so"'
@@ -522,6 +584,152 @@ PY
 
   local backup_dir=$PREFIX/tmp/steam-termux-fixups-backup
   local backup=$backup_dir/run-steam-tgcompat.sh
+  if [[ ! -e $backup ]]; then
+    if mkdir -p -- "$backup_dir" 2>/dev/null && cp -p -- "$target" "$backup" 2>/dev/null; then
+      log "saved backup: $backup"
+    else
+      warn "could not save backup $backup"
+    fi
+  fi
+
+  local mode
+  mode=$(stat -c %a -- "$target" 2>/dev/null || printf '700')
+  if chmod "$mode" "$tmp" 2>/dev/null && mv -f -- "$tmp" "$target" 2>/dev/null; then
+    changed "$target"
+  else
+    rm -f -- "$tmp"
+    warn "cannot replace $target"
+  fi
+}
+
+patch_steam_launch_wrapper() {
+  local target=$STEAM_ROOT/steam-sdkarm64/steam-launch-wrapper
+  [[ -f $target ]] || return 0
+  have python3 || { warn "python3 unavailable; skipping $target patch"; return 0; }
+  local dir tmp
+  dir=$(dirname -- "$target")
+  tmp=$(mktemp "$dir/.$(basename -- "$target").XXXXXX" 2>/dev/null) || {
+    warn "mktemp failed for $target"
+    return 0
+  }
+  if ! python3 - "$target" "$tmp" <<'PY'
+import re
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, 'r', encoding='utf-8', errors='surrogateescape', newline='') as f:
+    s = f.read()
+
+# Let LD_PRELOAD pass through so the game-env block below can sanitize it.
+s = s.replace('unset LD_PRELOAD LD_LIBRARY_PATH', 'unset LD_LIBRARY_PATH', 1)
+
+if '# mango-termux game env' not in s:
+    game_block = (
+        '# mango-termux game env\n'
+        'export PRESSURE_VESSEL_NO_BWRAP=1\n'
+        'if [[ -n ${LD_PRELOAD:-} ]]; then\n'
+        '  _mango_preload_clean=()\n'
+        '  IFS=: read -r -a _mango_preload_entries <<< "$LD_PRELOAD"\n'
+        '  for _mango_entry in "${_mango_preload_entries[@]}"; do\n'
+        '    [[ -z $_mango_entry ]] && continue\n'
+        '    [[ $_mango_entry == *gameoverlayrenderer.so* ]] && continue\n'
+        '    [[ -e $_mango_entry ]] || continue\n'
+        '    _mango_preload_clean+=("$_mango_entry")\n'
+        '  done\n'
+        '  if ((${#_mango_preload_clean[@]})); then\n'
+        '    _mango_preload_joined=$(IFS=:; printf \'%s\' "${_mango_preload_clean[*]}")\n'
+        '    export LD_PRELOAD=$_mango_preload_joined\n'
+        '  else\n'
+        '    unset LD_PRELOAD\n'
+        '  fi\n'
+        '  unset _mango_preload_clean _mango_preload_entries _mango_entry _mango_preload_joined\n'
+        'fi\n'
+        'unset LD_LIBRARY_PATH\n'
+        '_mango_prefix=${PREFIX:-/data/data/com.termux/files/usr}\n'
+        '_mango_mesa=$_mango_prefix/opt/mesa-kgsl\n'
+        'export LD_LIBRARY_PATH="$_mango_mesa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+        'export LIBGL_DRIVERS_PATH="$_mango_mesa/lib/dri"\n'
+        'export GBM_BACKENDS_PATH="$_mango_mesa/lib/gbm"\n'
+        'export MESA_LOADER_DRIVER_OVERRIDE=zink\n'
+        'export GALLIUM_DRIVER=zink\n'
+        'export TU_DEBUG=noconform\n'
+        '_mango_vk_icd="$_mango_mesa/share/vulkan/icd.d/freedreno_icd.aarch64.json"\n'
+        'if [[ ! -f $_mango_vk_icd ]]; then\n'
+        '  _mango_vk_icd="$_mango_prefix/share/vulkan/icd.d/freedreno_icd.aarch64.json"\n'
+        'fi\n'
+        'export VK_ICD_FILENAMES="$_mango_vk_icd"\n'
+        'export VK_DRIVER_FILES="$_mango_vk_icd"\n'
+        'unset _mango_prefix _mango_mesa _mango_vk_icd\n'
+        '# mango-termux game env end\n'
+    )
+    m = re.search(r'(?m)^unset LD_LIBRARY_PATH[ \t]*\n', s)
+    if m:
+        s = s[:m.end()] + game_block + s[m.end():]
+    else:
+        m = re.search(r'(?m)^(set -euo pipefail[ \t]*\n)', s)
+        if m:
+            s = s[:m.end()] + game_block + s[m.end():]
+        else:
+            m = re.search(r'(?m)^(#!.*\n)', s)
+            if m:
+                s = s[:m.end()] + game_block + s[m.end():]
+            else:
+                s = game_block + s
+
+if '# mango-termux pressure-vessel bypass' not in s:
+    bypass_block = (
+        '# mango-termux pressure-vessel bypass\n'
+        'if [[ ${1:-} == *"/SteamLinuxRuntime"* ]] && [[ ${1##*/} == "_v2-entry-point" ]]; then\n'
+        '  shift\n'
+        '  while (($#)) && [[ $1 != -- ]]; do\n'
+        '    shift\n'
+        '  done\n'
+        '  [[ ${1:-} == -- ]] && shift\n'
+        '  if (($#)); then\n'
+        '    if [[ -n ${STEAM_COMPAT_DATA_PATH:-} ]]; then\n'
+        '      printf \'pressure_vessel_bypass=1\\n\' >> "$STEAM_COMPAT_DATA_PATH/steam-launch-wrapper-termux.log"\n'
+        '    fi\n'
+        '    exec "$@"\n'
+        '  fi\n'
+        'fi\n'
+        '# mango-termux pressure-vessel bypass end\n'
+    )
+    pos = s.find('# Run direct x86_64 and i386 Linux game entry points')
+    if pos < 0:
+        needle = 'steam-launch-wrapper-termux.log"\nfi\n'
+        idx = s.find(needle)
+        if idx >= 0:
+            pos = idx + len(needle)
+    if pos < 0:
+        pos = len(s)
+    s = s[:pos] + bypass_block + s[pos:]
+
+with open(dst, 'w', encoding='utf-8', errors='surrogateescape', newline='') as f:
+    f.write(s)
+PY
+  then
+    rm -f -- "$tmp"
+    warn "python transform failed for $target"
+    return 0
+  fi
+
+  if [[ ! -s $tmp ]]; then
+    rm -f -- "$tmp"
+    warn "empty transform result for $target"
+    return 0
+  fi
+  if cmp -s -- "$target" "$tmp"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  if ! bash -n "$tmp" 2>/dev/null; then
+    rm -f -- "$tmp"
+    warn "patched $target failed bash -n; leaving original"
+    return 0
+  fi
+
+  local backup_dir=$PREFIX/tmp/steam-termux-fixups-backup
+  local backup=$backup_dir/steam-launch-wrapper
   if [[ ! -e $backup ]]; then
     if mkdir -p -- "$backup_dir" 2>/dev/null && cp -p -- "$target" "$backup" 2>/dev/null; then
       log "saved backup: $backup"
@@ -874,12 +1082,17 @@ fixup_elf_interpreters() {
     warn "no aarch64 glibc loader found; skipping ELF interpreter fixups"
     return 0
   fi
-  local rpath="$STEAM_ROOT/steam-linux-libs:$STEAM_ROOT/tgcompat-glibc/current/lib:$PREFIX/glibc/lib"
+  local -a extra_rpaths=(
+    "$STEAM_ROOT/steam-linux-libs"
+    "$STEAM_ROOT/tgcompat-glibc/current/lib"
+    "$PREFIX/glibc/lib"
+  )
 
   local -a roots=()
   local dir
   shopt -s nullglob
-  for dir in "$COMMON"/FEX-Emu* "$COMMON"/Proton*; do
+  for dir in "$COMMON"/FEX-Emu "$COMMON"/Proton* \
+    "$COMMON"/SteamLinuxRuntime_4-arm64 "$COMMON"/SteamLinuxRuntime_4; do
     [[ -d $dir ]] && roots+=("$dir")
   done
   shopt -u nullglob
@@ -893,9 +1106,9 @@ fixup_elf_interpreters() {
 import os
 import stat
 import struct
-import subprocess
 import sys
 
+old_interp = b'/lib/ld-linux-aarch64.so.1'
 for root in sys.argv[1:]:
     for dirpath, _dirnames, filenames in os.walk(root):
         for filename in filenames:
@@ -906,38 +1119,65 @@ for root in sys.argv[1:]:
                     continue
                 with open(path, 'rb') as f:
                     hdr = f.read(64)
+                    if len(hdr) < 64:
+                        continue
+                    if hdr[:4] != b'\x7fELF' or hdr[4] != 2 or hdr[5] != 1:
+                        continue
+                    if struct.unpack('<H', hdr[18:20])[0] != 183:
+                        continue
+                    phoff = struct.unpack('<Q', hdr[32:40])[0]
+                    phentsize = struct.unpack('<H', hdr[54:56])[0]
+                    phnum = struct.unpack('<H', hdr[56:58])[0]
+                    if phentsize < 56 or phnum == 0:
+                        continue
+                    f.seek(phoff)
+                    ph = f.read(phentsize * phnum)
+                    interp = None
+                    for i in range(phnum):
+                        off = i * phentsize
+                        if len(ph) < off + 56:
+                            break
+                        if struct.unpack('<I', ph[off:off + 4])[0] != 3:
+                            continue
+                        poff = struct.unpack('<Q', ph[off + 8:off + 16])[0]
+                        pfsz = struct.unpack('<Q', ph[off + 32:off + 40])[0]
+                        if pfsz == 0 or pfsz > 4096:
+                            break
+                        f.seek(poff)
+                        interp = f.read(pfsz).split(b'\0', 1)[0]
+                        break
+                if interp == old_interp:
+                    sys.stdout.buffer.write(os.fsencode(path) + b'\0')
             except OSError:
                 continue
-            if len(hdr) < 64:
-                continue
-            if hdr[:4] != b'\x7fELF':
-                continue
-            if hdr[4] != 2 or hdr[5] != 1:
-                continue
-            if struct.unpack('<H', hdr[18:20])[0] != 183:
-                continue
-            try:
-                res = subprocess.run(
-                    ['patchelf', '--print-interpreter', path],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10,
-                )
-            except Exception:
-                continue
-            if res.returncode != 0:
-                continue
-            interp = res.stdout.rstrip(b'\n')
-            if interp == b'/lib/ld-linux-aarch64.so.1':
-                sys.stdout.buffer.write(os.fsencode(path) + b'\0')
 PY
 )
   (( ${#matches[@]} > 0 )) || return 0
 
-  local patched=0 f mode tmp
+  local patched=0 f mode tmp existing new_rpath item
   for f in "${matches[@]}"; do
     [[ -f $f && ! -L $f ]] || continue
     mode=$(stat -c %a -- "$f" 2>/dev/null) || continue
+    existing=$(patchelf --print-rpath "$f" 2>/dev/null || true)
+    new_rpath=""
+    if [[ -n $existing ]]; then
+      local -a existing_parts=()
+      IFS=: read -r -a existing_parts <<< "$existing"
+      for item in "${existing_parts[@]}"; do
+        [[ -n $item ]] || continue
+        case ":$new_rpath:" in
+          *":$item:"*) ;;
+          *) new_rpath=${new_rpath:+$new_rpath:}$item ;;
+        esac
+      done
+    fi
+    for item in "${extra_rpaths[@]}"; do
+      case ":$new_rpath:" in
+        *":$item:"*) ;;
+        *) new_rpath=${new_rpath:+$new_rpath:}$item ;;
+      esac
+    done
+
     tmp=$(mktemp "$(dirname -- "$f")/.patchelf.XXXXXX" 2>/dev/null) || {
       warn "mktemp failed for $f"
       continue
@@ -947,7 +1187,7 @@ PY
       warn "cannot copy $f for interpreter patch"
       continue
     fi
-    if patchelf --set-interpreter "$loader" --force-rpath --set-rpath "$rpath" "$tmp" >/dev/null 2>&1; then
+    if patchelf --set-interpreter "$loader" --force-rpath --set-rpath "$new_rpath" "$tmp" >/dev/null 2>&1; then
       chmod "$mode" "$tmp" 2>/dev/null || true
       if mv -f -- "$tmp" "$f" 2>/dev/null; then
         patched=$((patched + 1))
@@ -962,7 +1202,92 @@ PY
   done
   if (( patched > 0 )); then
     CHANGES=$((CHANGES + 1))
-    log "patched $patched ELF interpreter(s) under FEX-Emu/Proton"
+    log "patched $patched ELF interpreter(s) under FEX-Emu/Proton/SteamLinuxRuntime"
+  fi
+}
+
+fixup_pressure_vessel_shim() {
+  [[ -d $COMMON ]] || return 0
+  have python3 || { warn "python3 unavailable; skipping pressure-vessel shim patch"; return 0; }
+  have patchelf || { warn "patchelf unavailable; skipping pressure-vessel shim patch"; return 0; }
+  local shim=$STEAM_ROOT/steam-linux-libs/steam-pv-root-shim.so
+  [[ -f $shim ]] || { warn "steam-pv-root-shim.so missing; skipping pressure-vessel shim patch"; return 0; }
+
+  local -a roots=()
+  local dir
+  shopt -s nullglob
+  for dir in "$COMMON"/SteamLinuxRuntime_4-arm64 "$COMMON"/SteamLinuxRuntime_4; do
+    [[ -d $dir ]] && roots+=("$dir")
+  done
+  shopt -u nullglob
+  (( ${#roots[@]} > 0 )) || return 0
+
+  local -a matches=()
+  local path
+  while IFS= read -r -d '' path; do
+    matches+=("$path")
+  done < <(python3 - "${roots[@]}" <<'PY'
+import os
+import stat
+import struct
+import sys
+
+for root in sys.argv[1:]:
+    for dirpath, _dirnames, filenames in os.walk(root):
+        if 'pressure-vessel-wrap' not in filenames:
+            continue
+        path = os.path.join(dirpath, 'pressure-vessel-wrap')
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            with open(path, 'rb') as f:
+                hdr = f.read(64)
+            if len(hdr) < 64:
+                continue
+            if hdr[:4] != b'\x7fELF' or hdr[4] != 2 or hdr[5] != 1:
+                continue
+            if struct.unpack('<H', hdr[18:20])[0] != 183:
+                continue
+            sys.stdout.buffer.write(os.fsencode(path) + b'\0')
+        except OSError:
+            continue
+PY
+)
+  (( ${#matches[@]} > 0 )) || return 0
+
+  local patched=0 f mode tmp
+  for f in "${matches[@]}"; do
+    [[ -f $f && ! -L $f ]] || continue
+    if patchelf --print-needed "$f" 2>/dev/null | grep -qx 'steam-pv-root-shim.so'; then
+      continue
+    fi
+    mode=$(stat -c %a -- "$f" 2>/dev/null) || continue
+    tmp=$(mktemp "$(dirname -- "$f")/.patchelf.XXXXXX" 2>/dev/null) || {
+      warn "mktemp failed for $f"
+      continue
+    }
+    if ! cp -p -- "$f" "$tmp" 2>/dev/null; then
+      rm -f -- "$tmp"
+      warn "cannot copy $f for pressure-vessel shim patch"
+      continue
+    fi
+    if patchelf --add-needed steam-pv-root-shim.so "$tmp" >/dev/null 2>&1; then
+      chmod "$mode" "$tmp" 2>/dev/null || true
+      if mv -f -- "$tmp" "$f" 2>/dev/null; then
+        patched=$((patched + 1))
+      else
+        rm -f -- "$tmp"
+        warn "cannot replace $f"
+      fi
+    else
+      rm -f -- "$tmp"
+      warn "patchelf --add-needed failed for $f"
+    fi
+  done
+  if (( patched > 0 )); then
+    CHANGES=$((CHANGES + 1))
+    log "added pressure-vessel root shim to $patched binary(ies)"
   fi
 }
 
@@ -971,14 +1296,17 @@ fixup_user_dirs
 fixup_libgallium
 fixup_dri_gbm
 fixup_openat2_shim
+fixup_pv_root_shim
 fixup_steam_wrapper
 fixup_fish_function
 patch_run_steam_tgcompat
+patch_steam_launch_wrapper
 fixup_webhelper_scripts
 if [[ -d $COMMON ]]; then
   fixup_shebangs
   patch_fex_compat_tool
   fixup_elf_interpreters
+  fixup_pressure_vessel_shim
 fi
 
 if (( CHANGES == 0 )); then
