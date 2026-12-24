@@ -220,6 +220,9 @@ Demonstration videos of MangoWM running on Termux (Adreno GPU, Turnip + Zink har
 ## 9. Documentation
 
 - [README.md](README.md) / [README_ru.md](README_ru.md) — current bilingual overview.
+- [SPECS.md](SPECS.md) / [SPECS_ru.md](SPECS_ru.md) — project specification, contracts, invariants, and acceptance criteria.
+- [TODO.md](TODO.md) / [TODO_ru.md](TODO_ru.md) — roadmap, priorities, milestones, and open tasks for the next session.
+- [PROGRESS.md](PROGRESS.md) / [PROGRESS_ru.md](PROGRESS_ru.md) — verified status, evidence log, blockers, and session handoff.
 - [TERMUX_NOCTALIA.md](TERMUX_NOCTALIA.md) / [TERMUX_NOCTALIA_ru.md](TERMUX_NOCTALIA_ru.md) — detailed native Noctalia guide.
 - [docs/](docs/index.md) — upstream MangoWM configuration documentation.
 - [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) — the fork required by Noctalia; MangoWM alone works on stock Termux `wlroots`.

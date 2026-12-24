@@ -214,6 +214,9 @@ mango-termux --gpu-probe --check
 ## 9. Документация
 
 - [README.md](README.md) / [README_ru.md](README_ru.md) — актуальный двуязычный обзор.
+- [SPECS.md](SPECS.md) / [SPECS_ru.md](SPECS_ru.md) — спецификация проекта, контракты, инварианты и критерии приёмки.
+- [TODO.md](TODO.md) / [TODO_ru.md](TODO_ru.md) — дорожная карта, приоритеты, milestone и открытые задачи для следующей сессии.
+- [PROGRESS.md](PROGRESS.md) / [PROGRESS_ru.md](PROGRESS_ru.md) — проверенный статус, журнал доказательств, блокеры и передача контекста.
 - [TERMUX_NOCTALIA.md](TERMUX_NOCTALIA.md) / [TERMUX_NOCTALIA_ru.md](TERMUX_NOCTALIA_ru.md) — подробное руководство по настройке, работе, проверке и устранению неполадок нативной Noctalia.
 - [docs/](docs/index.md) — документация MangoWM по конфигурации: привязки клавиш, параметры, визуальные эффекты, управление окнами, патчи.
 - [wlroots-termux](https://github.com/OceanSt0ne/wlroots-termux) — форк, нужный Noctalia; сам MangoWM работает на стоковом `wlroots` из Termux.
