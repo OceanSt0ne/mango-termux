@@ -14,9 +14,8 @@
 - [5. Нативная Noctalia](#5-нативная-noctalia)
 - [6. Конфигурация](#6-конфигурация)
 - [7. Устранение неполадок](#7-устранение-неполадок)
-- [8. Showcase](#8-showcase)
-- [9. Документация](#9-документация)
-- [10. Участники](#10-участники)
+- [8. Документация](#8-документация)
+- [9. Участники](#9-участники)
 
 ## 1. Обзор
 
@@ -203,15 +202,7 @@ mango-termux --gpu-probe --check
 - Нет Turnip с поддержкой KGSL: выполните `termux-compat/build-arch-turnip.sh`, затем `bash setup.sh --from-profile`.
 - `Termux glibc loader not found`: `apt install glibc-repo && apt update && apt install glibc-runner`.
 
-## 8. Showcase
-
-Демонстрационные видео MangoWM на Termux (Adreno GPU, Turnip + Zink аппаратный рендеринг):
-
-- [Screenrecorder-2026-11-18](showcase/Screenrecorder-2026-11-18-20-45-14-762.mp4)
-- [VID_20261120_202547](showcase/VID_20261120_202547.mp4)
-- [VID_20261204_160743](showcase/VID_20261204_160743.mp4)
-
-## 9. Документация
+## 8. Документация
 
 - [README.md](README.md) / [README_ru.md](README_ru.md) — актуальный двуязычный обзор.
 - [SPECS.md](SPECS.md) / [SPECS_ru.md](SPECS_ru.md) — спецификация проекта, контракты, инварианты и критерии приёмки.
@@ -223,7 +214,7 @@ mango-termux --gpu-probe --check
 - Upstream-проект: [mangowm/mango](https://github.com/mangowm/mango)
 - Лицензия: см. [LICENSE](LICENSE).
 
-## 10. Участники
+## 9. Участники
 
 Спасибо всем, кто помог сделать порт для Termux рабочим:
 

@@ -14,9 +14,8 @@
 - [5. Native Noctalia](#5-native-noctalia)
 - [6. Configuration](#6-configuration)
 - [7. Troubleshooting](#7-troubleshooting)
-- [8. Showcase](#8-showcase)
-- [9. Documentation](#9-documentation)
-- [10. Contributors](#10-contributors)
+- [8. Documentation](#8-documentation)
+- [9. Contributors](#9-contributors)
 
 ## 1. Overview
 
@@ -209,15 +208,7 @@ Common issues:
 - No KGSL-capable Turnip: run `termux-compat/build-arch-turnip.sh`, then `bash setup.sh --from-profile`.
 - `Termux glibc loader not found`: `apt install glibc-repo && apt update && apt install glibc-runner`.
 
-## 8. Showcase
-
-Demonstration videos of MangoWM running on Termux (Adreno GPU, Turnip + Zink hardware rendering):
-
-- [Screenrecorder-2026-11-18](showcase/Screenrecorder-2026-11-18-20-45-14-762.mp4)
-- [VID_20261120_202547](showcase/VID_20261120_202547.mp4)
-- [VID_20261204_160743](showcase/VID_20261204_160743.mp4)
-
-## 9. Documentation
+## 8. Documentation
 
 - [README.md](README.md) / [README_ru.md](README_ru.md) — current bilingual overview.
 - [SPECS.md](SPECS.md) / [SPECS_ru.md](SPECS_ru.md) — project specification, contracts, invariants, and acceptance criteria.
@@ -229,7 +220,7 @@ Demonstration videos of MangoWM running on Termux (Adreno GPU, Turnip + Zink har
 - Upstream project: [mangowm/mango](https://github.com/mangowm/mango)
 - License: see [LICENSE](LICENSE).
 
-## 10. Contributors
+## 9. Contributors
 
 Thanks to everyone who helped make the Termux port work:
 
