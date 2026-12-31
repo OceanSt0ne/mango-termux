@@ -18,6 +18,18 @@ quiet=0
 force=0
 check_only=0
 prefix="${PREFIX:-$default_prefix}"
+if [[ -z ${HOME:-} ]]; then
+  HOME="$(dirname "$prefix")/home"
+fi
+: "${PATH:=}"
+for _path_dir in "$prefix/bin" "$HOME/.local/bin"; do
+  case ":$PATH:" in
+    *":$_path_dir:"*) ;;
+    *) PATH="$_path_dir${PATH:+:$PATH}" ;;
+  esac
+done
+unset _path_dir
+export PATH
 
 usage() {
   cat <<'EOF'
@@ -155,6 +167,16 @@ fi
 if ((force == 0)) && is_installed_current; then
   log "Xwayland $version (KGSL) is already up to date: $wrapper_bin"
   exit 0
+fi
+
+# Meson is commonly installed through pip into $HOME/.local/bin. Install it
+# on demand before checking the full dependency list.
+if ! command -v meson >/dev/null 2>&1; then
+  if command -v python >/dev/null 2>&1; then
+    printf 'meson not found; installing with python -m pip install --user meson\n' >&2
+    python -m pip install --user meson >&2 || true
+    hash -r 2>/dev/null || true
+  fi
 fi
 
 # Check required build tools.

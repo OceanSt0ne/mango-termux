@@ -22,7 +22,8 @@ fi
 echo "==> Installing Mesa build dependencies"
 pacman -S --needed --noconfirm --disable-sandbox \
   meson ninja curl python-mako python-yaml python-packaging \
-  python-setuptools glslang libclc pkgconf libxrandr gcc
+  python-setuptools glslang libclc pkgconf libxrandr gcc \
+  byacc bison flex cmake libdisplay-info
 
 # sccache may be injected as the CMake compiler launcher; its default temp
 # directory (/data/local/tmp) is not visible inside the proot.

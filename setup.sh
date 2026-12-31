@@ -27,7 +27,17 @@ fi
 if [[ -z ${TMPDIR:-} || $TMPDIR == "/tmp" ]]; then
   TMPDIR="$PREFIX/tmp"
 fi
-export PREFIX HOME TMPDIR
+# Make pip-installed build tools (meson, ninja) visible even when the caller
+# starts with a minimal PATH.
+: "${PATH:=}"
+for _path_dir in "$PREFIX/bin" "$HOME/.local/bin"; do
+  case ":$PATH:" in
+    *":$_path_dir:"*) ;;
+    *) PATH="$_path_dir${PATH:+:$PATH}" ;;
+  esac
+done
+unset _path_dir
+export PREFIX HOME TMPDIR PATH
 
 profile_dir="$PREFIX/etc/mango-termux"
 install_env="$profile_dir/install.env"
@@ -413,7 +423,15 @@ stage_dependencies() {
 
   if ! command -v meson >/dev/null 2>&1; then
     info "    installing Meson with pip"
-    python -m pip install --user meson || warn "could not install Meson with pip"
+    if command -v python >/dev/null 2>&1; then
+      python -m pip install --user meson || warn "could not install Meson with pip"
+      hash -r 2>/dev/null || true
+    else
+      warn "python not found; cannot install Meson with pip"
+    fi
+  fi
+  if ! command -v meson >/dev/null 2>&1; then
+    warn "Meson is not on PATH; add $HOME/.local/bin and $PREFIX/bin to PATH"
   fi
   info "    package step complete"
 }

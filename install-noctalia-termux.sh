@@ -14,7 +14,15 @@ fi
 if [[ -z ${TMPDIR:-} || $TMPDIR == "/tmp" ]]; then
   TMPDIR="$PREFIX/tmp"
 fi
-export PREFIX HOME TMPDIR
+: "${PATH:=}"
+for _path_dir in "$PREFIX/bin" "$HOME/.local/bin"; do
+  case ":$PATH:" in
+    *":$_path_dir:"*) ;;
+    *) PATH="$_path_dir${PATH:+:$PATH}" ;;
+  esac
+done
+unset _path_dir
+export PREFIX HOME TMPDIR PATH
 
 usage() {
   cat <<'EOF'
@@ -544,15 +552,19 @@ ensure_rootfs_packages() {
       return 0
       ;;
   esac
+  local -a rootfs_pkgs=(
+    mesa vulkan-freedreno vulkan-swrast vulkan-tools
+    byacc bison flex cmake libdisplay-info
+  )
   if proot-distro login "$container" -- \
-       pacman -Q mesa vulkan-freedreno vulkan-swrast vulkan-tools \
+       pacman -Q "${rootfs_pkgs[@]}" \
        >/dev/null 2>&1; then
     info "rootfs HWA packages already installed"
   else
-    info "installing rootfs HWA packages: mesa vulkan-freedreno vulkan-swrast vulkan-tools"
+    info "installing rootfs HWA packages: ${rootfs_pkgs[*]}"
     if ! proot-distro login "$container" -- \
          pacman -Sy --noconfirm --needed --disable-sandbox \
-         mesa vulkan-freedreno vulkan-swrast vulkan-tools; then
+         "${rootfs_pkgs[@]}"; then
       warn "could not install rootfs HWA packages (continuing)"
     fi
   fi

@@ -20,6 +20,15 @@ if [[ -z ${HOME:-} ]]; then
   HOME="$(dirname "$PREFIX")/home"
 fi
 export PREFIX HOME
+: "${PATH:=}"
+for _path_dir in "$PREFIX/bin" "$HOME/.local/bin"; do
+  case ":$PATH:" in
+    *":$_path_dir:"*) ;;
+    *) PATH="$_path_dir${PATH:+:$PATH}" ;;
+  esac
+done
+unset _path_dir
+export PATH
 
 die() {
   printf 'error: %s\n' "$*" >&2

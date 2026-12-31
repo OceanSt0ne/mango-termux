@@ -24,7 +24,30 @@ if command -v readlink >/dev/null 2>&1; then
 fi
 self_dir="$(cd "$(dirname "$self_path")" && pwd)"
 : "${PREFIX:=/data/data/com.termux/files/usr}"
+if [[ -z ${HOME:-} ]]; then
+  HOME="$(dirname "$PREFIX")/home"
+fi
 : "${TMPDIR:=/tmp}"
+# Include pip --user scripts (meson/ninja) and the Termux prefix explicitly.
+: "${PATH:=}"
+for _path_dir in "$PREFIX/bin" "$HOME/.local/bin"; do
+  case ":$PATH:" in
+    *":$_path_dir:"*) ;;
+    *) PATH="$_path_dir${PATH:+:$PATH}" ;;
+  esac
+done
+unset _path_dir
+export PREFIX HOME TMPDIR PATH
+
+# Meson is commonly installed through pip into $HOME/.local/bin. Install it
+# on demand before checking the rest of the build dependencies.
+if ! command -v meson >/dev/null 2>&1; then
+  if command -v python >/dev/null 2>&1; then
+    echo "meson not found; installing with python -m pip install --user meson" >&2
+    python -m pip install --user meson >&2 || true
+    hash -r 2>/dev/null || true
+  fi
+fi
 
 missing=""
 for cmd in clang pkg-config meson ninja patchelf git; do
@@ -67,7 +90,7 @@ if [[ -n "$missing" ]]; then
   echo "  libglvnd-dev mesa mesa-dev mesa-vulkan-icd-freedreno \\"
   echo "  littlecms vulkan-loader pcre2 pango cjson libandroid-wordexp"
   echo "  dpkg curl"
-  echo "  python -m pip install meson"
+  echo "  python -m pip install --user meson  # ensure $HOME/.local/bin is on PATH"
   exit 1
 fi
 
